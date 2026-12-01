@@ -6,3 +6,5 @@ addon.log
 backup_addon_collection.json
 stats.json
 feedback.json
+nightknight-player/
+.stats-salt

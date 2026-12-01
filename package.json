@@ -7,7 +7,9 @@
   "author": "NightKnight",
   "license": "MIT",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "check": "node --check server.js worker.js api/index.js",
+    "test": "node --test test/addon.test.js"
   },
   "dependencies": {}
 }

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
 
 const __filename = (typeof import.meta !== 'undefined' && import.meta.url && import.meta.url.startsWith('file:'))
@@ -15,6 +16,7 @@ const __dirname = path.dirname(__filename);
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 
 const TMDB_API_KEY = process.env.TMDB_API_KEY || '3157bd6dacbc3a653ae2e5a3b19beb20';
+const TMDB_KEY_STORE = new AsyncLocalStorage();
 const PORT = process.env.PORT || 7000;
 const HOST = process.env.HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
 
@@ -1632,11 +1634,6 @@ function getCurrentAndUpcomingPrograms(channel, countryCode = 'GB', hoursAhead =
   return { nowPlaying, upcoming, guideText };
 }
 
-// Helper: Formats a real-time, hour-by-hour dynamic TV Guide for a channel
-function formatTvGuide(channel, countryCode = 'GB') {
-  return getCurrentAndUpcomingPrograms(channel, countryCode).guideText;
-}
-
 const EXT_CHANNEL_BY_ID = new Map();
 
 function mapIptvGenres(rawGroup = '', streamType = 'hls', regionCode = 'GB') {
@@ -1692,7 +1689,7 @@ function parseM3uPlaylist(text = '', defaultRegion = 'ALL') {
       const meta = pendingMeta;
       pendingMeta = null;
 
-      if (!/^https?:\/\//i.test(url)) continue;
+      if (!isSafeUpstream(url)) continue;
       if (/\.mpd(\?|$)|widevine|playready|clearkey/i.test(url)) continue;
       if (/\[geo-blocked\]|\[not 24\/7\]/i.test(meta.name)) continue;
 
@@ -1707,6 +1704,12 @@ function parseM3uPlaylist(text = '', defaultRegion = 'ALL') {
 
       const regionPrefix = (chCountry && /^[A-Z]{2}$/.test(chCountry)) ? chCountry.toLowerCase() : 'global';
       const id = `tv:ext_${regionPrefix}_${normName.slice(0, 44)}`;
+      const safeLogo = (meta.logo && isSafeUpstream(meta.logo))
+        ? meta.logo
+        : 'https://cdn-icons-png.flaticon.com/512/2991/2991148.png';
+      const safeBg = (meta.logo && isSafeUpstream(meta.logo))
+        ? meta.logo
+        : 'https://images.unsplash.com/photo-1522869635100-9f4c5e86aa37?w=1280&q=80';
 
       items.push({
         id,
@@ -1714,8 +1717,8 @@ function parseM3uPlaylist(text = '', defaultRegion = 'ALL') {
         normName,
         name: `${cleanName}${badgeSuffix}`,
         rawName: cleanName,
-        logo: meta.logo || 'https://cdn-icons-png.flaticon.com/512/2991/2991148.png',
-        background: meta.logo || 'https://images.unsplash.com/photo-1522869635100-9f4c5e86aa37?w=1280&q=80',
+        logo: safeLogo,
+        background: safeBg,
         country: chCountry,
         genres: mapIptvGenres(meta.group, st, chCountry),
         streamType: st,
@@ -1842,9 +1845,10 @@ async function fetchExternalLiveTvChannels(regionCode = 'GB') {
 function normalizeUpstream(raw) {
   if (typeof raw !== 'string') return null;
   let u = raw.trim();
-  if (!u) return null;
+  if (!u || u.length > 600) return null;
   if (u.startsWith('stremio://')) u = 'https://' + u.slice('stremio://'.length);
   u = u.replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+  if (u.length > 600) return null;
   return isSafeUpstream(u) ? u : null;
 }
 
@@ -1858,28 +1862,173 @@ function isSafeUpstream(u) {
     if (!h || !h.includes('.')) return false;
     if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return false;
     if (/^[\d.]+$/.test(h) || h.includes(':') || h.startsWith('[')) return false;
-    if (u.length > 600) return false;
+    if (u.length > 4096) return false;
     return true;
   } catch (e) {
     return false;
   }
 }
 
-const SUPPORTED_PREF_LANGS = ['en', 'es', 'fr', 'de', 'it', 'pt', 'hi', 'ja', 'ko', 'ru', 'nl', 'pl', 'tr', 'ar', 'any'];
+async function safeFetchNoPrivateRedirects(targetUrl, init = {}, maxRedirects = 3) {
+  let currentUrl = String(targetUrl || '');
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!isSafeUpstream(currentUrl)) {
+      throw new Error('Blocked unsafe target URL');
+    }
+    const res = await fetch(currentUrl, { ...init, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return res;
+      if (hop === maxRedirects) {
+        throw new Error('Too many redirects');
+      }
+      currentUrl = new URL(loc, currentUrl).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error('Too many redirects');
+}
+
+const SUPPORTED_PREF_LANGS = ['en', 'es', 'fr', 'de', 'it', 'pt', 'hi', 'ta', 'ja', 'ko', 'ru', 'nl', 'pl', 'tr', 'ar', 'any'];
 const SUPPORTED_DUB_PREFS = ['dub_or_orig', 'dub_first', 'sub_orig'];
 const SUPPORTED_MAX_QUALITIES = ['any', '1080p', '4k_only'];
 const SUPPORTED_SUB_MODES = ['all', 'signs_only'];
+
+// Complete ISO 639-1 -> ISO 639-2B map for universal stream detection, YouTube captions & OpenSubtitles/SubDL sorting
+const ISO_639_1_TO_2 = {
+  aa:'aar', ab:'abk', ae:'ave', af:'afr', ak:'aka', am:'amh', an:'arg', ar:'ara', as:'asm', av:'ava', ay:'aym', az:'aze',
+  ba:'bak', be:'bel', bg:'bul', bh:'bih', bi:'bis', bm:'bam', bn:'ben', bo:'tib', br:'bre', bs:'bos',
+  ca:'cat', ce:'che', ch:'cha', co:'cos', cr:'cre', cs:'cze', cu:'chu', cv:'chv', cy:'wel',
+  da:'dan', de:'ger', dv:'div', dz:'dzo',
+  ee:'ewe', el:'gre', en:'eng', eo:'epo', es:'spa', et:'est', eu:'baq',
+  fa:'per', ff:'ful', fi:'fin', fj:'fij', fo:'fao', fr:'fre', fy:'fry',
+  ga:'gle', gd:'gla', gl:'glg', gn:'grn', gu:'guj', gv:'glv',
+  ha:'hau', he:'heb', hi:'hin', ho:'hmo', hr:'hrv', ht:'hat', hu:'hun', hy:'arm', hz:'her',
+  ia:'ina', id:'ind', ie:'ile', ig:'ibo', ii:'iii', ik:'ipk', io:'ido', is:'ice', it:'ita', iu:'iku',
+  ja:'jpn', jv:'jav',
+  ka:'geo', kg:'kon', ki:'kik', kj:'kua', kk:'kaz', kl:'kal', km:'khm', kn:'kan', ko:'kor', kr:'kau', ks:'kas', ku:'kur', kv:'kom', kw:'cor', ky:'kir',
+  la:'lat', lb:'ltz', lg:'lug', li:'lim', ln:'lin', lo:'lao', lt:'lit', lu:'lub', lv:'lav',
+  mg:'mlg', mh:'mah', mi:'mao', mk:'mac', ml:'mal', mn:'mon', mr:'mar', ms:'may', mt:'mlt', my:'bur',
+  na:'nau', nb:'nob', nd:'nde', ne:'nep', ng:'ndo', nl:'dut', nn:'nno', no:'nor', nr:'nbl', nv:'nav', ny:'nya',
+  oc:'oci', oj:'oji', om:'orm', or:'ori', os:'oss',
+  pa:'pan', pi:'pli', pl:'pol', ps:'pus', pt:'por',
+  qu:'que',
+  rm:'roh', rn:'run', ro:'rum', ru:'rus', rw:'kin',
+  sa:'san', sc:'srd', sd:'snd', se:'sme', sg:'sag', si:'sin', sk:'slo', sl:'slv', sm:'smo', sn:'sna', so:'som', sq:'alb', sr:'srp', ss:'ssw', st:'sot', su:'sun', sv:'swe', sw:'swa',
+  ta:'tam', te:'tel', tg:'tgk', th:'tha', ti:'tir', tk:'tuk', tl:'tgl', tn:'tsn', to:'ton', tr:'tur', ts:'tso', tt:'tat', tw:'twi', ty:'tah',
+  ug:'uig', uk:'ukr', ur:'urd', uz:'uzb',
+  ve:'ven', vi:'vie', vo:'vol',
+  wa:'wln', wo:'wol',
+  xh:'xho',
+  yi:'yid', yo:'yor',
+  za:'zha', zh:'chi', zu:'zul'
+};
+
+const ISO_639_2T_ALIASES = {
+  bo: 'bod', cs: 'ces', cy: 'cym', de: 'deu', el: 'ell', eu: 'eus', fa: 'fas',
+  fr: 'fra', hy: 'hye', is: 'isl', ka: 'kat', mi: 'mri', mk: 'mkd', ms: 'msa',
+  my: 'mya', nl: 'nld', ro: 'ron', sk: 'slk', sq: 'sqi', zh: 'zho'
+};
+
+const ISO_639_2_TO_1 = (() => {
+  const m = {};
+  for (const [k1, k2] of Object.entries(ISO_639_1_TO_2)) m[k2] = k1;
+  for (const [k1, k2t] of Object.entries(ISO_639_2T_ALIASES)) m[k2t] = k1;
+  m.pob = 'pt';
+  m.spl = 'es';
+  return m;
+})();
+
+const ISO_639_1_SCRIPTS = {
+  am: /[\u1200-\u137F]/,
+  ar: /[\u0600-\u06FF]/,
+  bn: /[\u0980-\u09FF]/,
+  el: /[\u0370-\u03FF]/,
+  gu: /[\u0A80-\u0AFF]/,
+  he: /[\u0590-\u05FF]/,
+  hi: /[\u0900-\u097F]/,
+  hy: /[\u0530-\u058F]/,
+  ja: /[\u3040-\u30FF]/,
+  ka: /[\u10A0-\u10FF]/,
+  km: /[\u1780-\u17FF]/,
+  kn: /[\u0C80-\u0CFF]/,
+  ko: /[\uAC00-\uD7AF]/,
+  ml: /[\u0D00-\u0D7F]/,
+  my: /[\u1000-\u109F]/,
+  pa: /[\u0A00-\u0A7F]/,
+  ru: /[А-Яа-яЁё]/,
+  si: /[\u0D80-\u0DFF]/,
+  ta: /[\u0B80-\u0BFF]/,
+  te: /[\u0C00-\u0C7F]/,
+  th: /[\u0E00-\u0E7F]/,
+  uk: /[\u0404\u0406\u0407\u0490\u0491\u0454\u0456\u0457]/,
+  zh: /[\u4E00-\u9FFF]/
+};
+
+const ISO_639_1_NATIVE_HINTS = {
+  en: 'English', es: 'Español', fr: 'Français', de: 'Deutsch', it: 'Italiano',
+  pt: 'Português', hi: 'हिन्दी', ta: 'தமிழ்', ja: '日本語', ko: '한국어',
+  ru: 'Русский', nl: 'Nederlands', pl: 'Polski', tr: 'Türkçe', ar: 'العربية',
+  te: 'తెలుగు', ml: 'മലയാളം', kn: 'ಕನ್ನಡ', bn: 'বাংলা', pa: 'ਪੰਜਾਬੀ',
+  mr: 'मराठी', gu: 'ગુજરાતી', ur: 'اردو', si: 'සිංහල', zh: '中文',
+  vi: 'Tiếng Việt', th: 'ไทย', id: 'Bahasa Indonesia', ms: 'Bahasa Melayu',
+  uk: 'Українська', sv: 'Svenska', no: 'Norsk', da: 'Dansk', fi: 'Suomi',
+  el: 'Ελληνικά', he: 'עברית', cs: 'Čeština', sk: 'Slovenčina', ro: 'Română',
+  hu: 'Magyar', bg: 'Български', hr: 'Hrvatski', sr: 'Српски', fa: 'فارسی',
+  tl: 'Tagalog', sw: 'Kiswahili'
+};
+
+let LANG_DISPLAY_NAMES_EN = null;
+try {
+  if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
+    LANG_DISPLAY_NAMES_EN = new Intl.DisplayNames(['en'], { type: 'language' });
+  }
+} catch (_) {}
+
+function getIsoLangLabel(code) {
+  const c = String(code || '').toLowerCase();
+  if (!c) return '';
+  if (LANG_DISPLAY_NAMES_EN) {
+    try {
+      const name = LANG_DISPLAY_NAMES_EN.of(c);
+      if (name && name.toLowerCase() !== c) return name;
+    } catch (_) {}
+  }
+  return c.toUpperCase();
+}
+
+function isValidPrefLang(code) {
+  const clean = String(code || '').trim().toLowerCase();
+  return clean === 'any' || Boolean(ISO_639_1_TO_2[clean]);
+}
+
+function normalizeSubLangToIso639_2(rawLang = '') {
+  const cleaned = String(rawLang || '').trim().toLowerCase();
+  if (!cleaned) return 'eng';
+  const base = cleaned.split(/[-_]/)[0];
+  if (ISO_639_1_TO_2[base]) return ISO_639_1_TO_2[base];
+  if (ISO_639_2_TO_1[base]) return ISO_639_1_TO_2[ISO_639_2_TO_1[base]] || base;
+  for (const code1 of Object.keys(ISO_639_1_TO_2)) {
+    const label = getIsoLangLabel(code1).toLowerCase();
+    if (label && label === cleaned) return ISO_639_1_TO_2[code1];
+  }
+  return base;
+}
 
 const DEFAULT_USER_CONFIG = {
   upstream: normalizeUpstream(APP_CONFIG.upstreamScraper) || 'https://torrentio.strem.fun',
   hideRisk: !!APP_CONFIG.filterHighBufferRisk,
   region: REGIONS[APP_CONFIG.defaultRegion] ? APP_CONFIG.defaultRegion : 'GB',
   realDebrid: '',
+  tmdbApiKey: '',
   youtubeSubs: '',
   youtubeApiKey: '',
   twitchFollows: '',
   twitchClientId: '',
+  subdlApiKey: '',
   prefLang: 'en',
+  invalidPrefLang: '',
   dubPref: 'dub_or_orig',
   maxQuality: 'any',
   subMode: 'all'
@@ -1910,7 +2059,11 @@ function decodeUserConfig(segment) {
       if (typeof json.region === 'string' && REGIONS[json.region.toUpperCase()]) cfg.region = json.region.toUpperCase();
       if (typeof json.prefLang === 'string') {
         const cleanLang = json.prefLang.trim().toLowerCase();
-        if (SUPPORTED_PREF_LANGS.includes(cleanLang)) cfg.prefLang = cleanLang;
+        if (isValidPrefLang(cleanLang)) {
+          cfg.prefLang = cleanLang;
+        } else if (cleanLang) {
+          cfg.invalidPrefLang = cleanLang.slice(0, 24);
+        }
       }
       if (typeof json.dubPref === 'string') {
         const cleanDub = json.dubPref.trim().toLowerCase();
@@ -1949,6 +2102,18 @@ function decodeUserConfig(segment) {
           cfg.twitchClientId = cleanTwId;
         }
       }
+      if (typeof json.subdlApiKey === 'string') {
+        const cleanSubdlKey = json.subdlApiKey.trim();
+        if (/^[A-Za-z0-9_-]{10,128}$/.test(cleanSubdlKey)) {
+          cfg.subdlApiKey = cleanSubdlKey;
+        }
+      }
+      if (typeof json.tmdbApiKey === 'string') {
+        const cleanTmdbKey = json.tmdbApiKey.trim();
+        if (/^[A-Za-z0-9._-]{16,320}$/.test(cleanTmdbKey)) {
+          cfg.tmdbApiKey = cleanTmdbKey;
+        }
+      }
     }
   } catch (e) {
     // Invalid config segment -> safe defaults
@@ -1977,9 +2142,29 @@ const IS_SERVERLESS = Boolean(
   process.env.VERCEL || process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.CF_PAGES
 );
 const STATS_PATH = IS_SERVERLESS ? '/tmp/stats.json' : path.join(__dirname, 'stats.json');
+const STATS_SALT_PATH = path.join(__dirname, '.stats-salt');
 let statsSalt = '';
 function getStatsSalt() {
-  if (!statsSalt) statsSalt = crypto.randomBytes(16).toString('hex');
+  if (statsSalt) return statsSalt;
+  if (process.env.STATS_SALT && process.env.STATS_SALT.trim().length >= 8) {
+    statsSalt = process.env.STATS_SALT.trim();
+    return statsSalt;
+  }
+  if (!IS_SERVERLESS) {
+    try {
+      if (fs.existsSync(STATS_SALT_PATH)) {
+        const saved = fs.readFileSync(STATS_SALT_PATH, 'utf-8').trim();
+        if (saved.length >= 16) {
+          statsSalt = saved;
+          return statsSalt;
+        }
+      }
+      statsSalt = crypto.randomBytes(16).toString('hex');
+      fs.writeFileSync(STATS_SALT_PATH, statsSalt, { mode: 0o600 });
+      return statsSalt;
+    } catch (_) {}
+  }
+  statsSalt = crypto.randomBytes(16).toString('hex');
   return statsSalt;
 }
 
@@ -2060,11 +2245,15 @@ function getTmdbRegion(regionCode) {
 const ID_TITLE_CACHE = new Map();
 
 function loadStats() {
+  const todayUtc = new Date().toISOString().slice(0, 10);
   try {
     if (fs.existsSync(STATS_PATH)) {
       const data = JSON.parse(fs.readFileSync(STATS_PATH, 'utf-8'));
+      const savedDay = typeof data.dailyDate === 'string' ? data.dailyDate : todayUtc;
       return {
         startedAt: data.startedAt || new Date().toISOString(),
+        dailyDate: todayUtc,
+        dailyDynamicRequests: savedDay === todayUtc ? (Number(data.dailyDynamicRequests) || 0) : 0,
         totalRequests: data.totalRequests || 0,
         manifestRequests: data.manifestRequests || 0,
         catalogRequests: data.catalogRequests || 0,
@@ -2089,9 +2278,16 @@ function loadStats() {
         lastRequestAt: data.lastRequestAt || null
       };
     }
-  } catch (e) {}
+  } catch (e) {
+    console.error('[Stats] Corrupt stats.json detected; backing up:', e.message);
+    try {
+      fs.renameSync(STATS_PATH, `${STATS_PATH}.corrupt-${Date.now()}`);
+    } catch (_) {}
+  }
   return {
     startedAt: new Date().toISOString(),
+    dailyDate: todayUtc,
+    dailyDynamicRequests: 0,
     totalRequests: 0,
     manifestRequests: 0,
     catalogRequests: 0,
@@ -2135,7 +2331,9 @@ function persistStats() {
   saveStatsTimer = setTimeout(() => {
     saveStatsTimer = null;
     try {
-      fs.writeFileSync(STATS_PATH, JSON.stringify(exportStatsSnapshot(), null, 2), 'utf-8');
+      const tmpPath = `${STATS_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(exportStatsSnapshot(), null, 2), 'utf-8');
+      fs.renameSync(tmpPath, STATS_PATH);
     } catch (e) {}
   }, 3000);
 }
@@ -2171,6 +2369,8 @@ const RECENT_ACTIVITY = [];
 function exportStatsSnapshot() {
   return {
     startedAt: STATS.startedAt,
+    dailyDate: STATS.dailyDate || new Date().toISOString().slice(0, 10),
+    dailyDynamicRequests: STATS.dailyDynamicRequests || 0,
     totalRequests: STATS.totalRequests || 0,
     manifestRequests: STATS.manifestRequests || 0,
     catalogRequests: STATS.catalogRequests || 0,
@@ -2206,6 +2406,11 @@ function exportStatsSnapshot() {
 /** Merge a persisted telemetry snapshot into the active STATS store without regressing counts. */
 function importStatsSnapshot(data) {
   if (!data || typeof data !== 'object') return;
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  if (typeof data.dailyDate === 'string' && data.dailyDate === todayUtc && typeof data.dailyDynamicRequests === 'number' && Number.isFinite(data.dailyDynamicRequests)) {
+    STATS.dailyDate = todayUtc;
+    STATS.dailyDynamicRequests = Math.max(STATS.dailyDynamicRequests || 0, data.dailyDynamicRequests);
+  }
   const numericFields = [
     'totalRequests', 'manifestRequests', 'catalogRequests', 'metaRequests',
     'streamRequests', 'rdStreamRequests', 'freeStreamRequests', 'subtitleRequests',
@@ -2272,8 +2477,8 @@ function recordClient(req, userConfig = DEFAULT_USER_CONFIG, pathname = '/') {
     STATS.edgeCacheMisses = Math.max(STATS.edgeCacheMisses || 0, parseInt(req.headers['x-cf-edge-misses'], 10) || 0);
   }
 
-  // 1. Ignore internal APIs, health checks, static assets, and favicon
-  if (pathname.startsWith('/_vercel') || pathname === '/api/stats' || pathname === '/api/health' || pathname === '/config' || pathname === '/info' || pathname === '/gradio_api/info' || pathname === '/startup-events' || pathname === '/icon.png' || pathname === '/background.png' || pathname === '/favicon.ico') {
+  // 1. Ignore configure/landing pages, internal APIs, health checks, static assets, and favicon from install/client counts
+  if (pathname === '/' || pathname === '/configure' || pathname.startsWith('/_vercel') || pathname === '/api/stats' || pathname === '/api/health' || pathname === '/api/feedback' || pathname === '/config' || pathname === '/info' || pathname === '/gradio_api/info' || pathname === '/startup-events' || pathname === '/icon.png' || pathname === '/background.png' || pathname === '/favicon.ico') {
     return;
   }
 
@@ -2287,6 +2492,13 @@ function recordClient(req, userConfig = DEFAULT_USER_CONFIG, pathname = '/') {
 
   // 3. Normalize client identity strictly by IP hash so Stremio UI + Player + Internal server on one device count as 1 user
   getServerBootTime();
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  if (STATS.dailyDate !== todayUtc) {
+    STATS.dailyDate = todayUtc;
+    STATS.dailyDynamicRequests = 0;
+  }
+  STATS.dailyDynamicRequests = (STATS.dailyDynamicRequests || 0) + 1;
+
   const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
   const hash = crypto.createHash('sha256').update(ip + getStatsSalt()).digest('hex').slice(0, 16);
 
@@ -2300,8 +2512,7 @@ function recordClient(req, userConfig = DEFAULT_USER_CONFIG, pathname = '/') {
   STATS.estimatedInstalls = Math.max(STATS.estimatedInstalls, STATS.uniqueClients.size);
 
   const rawCountry = String(req.headers['x-vercel-ip-country'] || req.headers['cf-ipcountry'] || '').trim().toUpperCase();
-  const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-  const countryCode = /^[A-Z]{2}$/.test(rawCountry) ? rawCountry : (isLocal ? 'GB' : 'UNK');
+  const countryCode = /^[A-Z]{2}$/.test(rawCountry) ? rawCountry : 'UNK';
   if (!STATS.countryCounts || typeof STATS.countryCounts !== 'object') STATS.countryCounts = {};
   if (!STATS.clientCountries || typeof STATS.clientCountries !== 'object') STATS.clientCountries = {};
   STATS.countryCounts[countryCode] = (STATS.countryCounts[countryCode] || 0) + 1;
@@ -3226,22 +3437,32 @@ function getManifest(baseUrl, userConfig = DEFAULT_USER_CONFIG, rootUrl = baseUr
   return manifest;
 }
 
-// Helper: fetch TMDb JSON
+// Helper: fetch TMDb JSON (uses per-user override via TMDB_KEY_STORE when present, otherwise shared fallback key)
 async function fetchTmdb(endpoint, params = {}) {
+  const activeKey = (TMDB_KEY_STORE.getStore() || '').trim() || TMDB_API_KEY;
+  const isBearer = activeKey.length > 64;
   const url = new URL(`https://api.themoviedb.org/3${endpoint}`);
-  url.searchParams.set('api_key', TMDB_API_KEY);
+  if (!isBearer) {
+    url.searchParams.set('api_key', activeKey);
+  }
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== '') {
       url.searchParams.set(k, v);
     }
   }
 
-  const cacheKey = url.toString();
+  const keyTag = activeKey !== TMDB_API_KEY
+    ? crypto.createHash('sha256').update(activeKey).digest('hex').slice(0, 10)
+    : 'def';
+  const cacheKey = `${keyTag}:${url.toString()}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
+  const headers = { 'Accept': 'application/json' };
+  if (isBearer) headers['Authorization'] = `Bearer ${activeKey}`;
+
   const res = await fetch(url.toString(), {
-    headers: { 'Accept': 'application/json' },
+    headers,
     signal: AbortSignal.timeout(6500)
   });
   if (!res.ok) {
@@ -3426,7 +3647,7 @@ async function resolveYouTubeDirectStreams(videoId = '') {
       if (Array.isArray(rawTracks) && rawTracks.length > 0) {
         const ytLangMap = {
           en: 'eng', es: 'spa', fr: 'fre', de: 'ger', it: 'ita',
-          pt: 'por', hi: 'hin', ja: 'jpn', ko: 'kor', ru: 'rus',
+          pt: 'por', hi: 'hin', ta: 'tam', ja: 'jpn', ko: 'kor', ru: 'rus',
           nl: 'dut', pl: 'pol', tr: 'tur', ar: 'ara'
         };
         const seenUrls = new Set();
@@ -3435,7 +3656,7 @@ async function resolveYouTubeDirectStreams(videoId = '') {
           seenUrls.add(t.baseUrl);
           const rawCode = String(t.languageCode || 'en').toLowerCase();
           const baseCode = rawCode.split('-')[0];
-          const mappedLang = ytLangMap[baseCode] || rawCode || 'eng';
+          const mappedLang = ytLangMap[baseCode] || ISO_639_1_TO_2[baseCode] || rawCode || 'eng';
           const vttUrl = t.baseUrl.includes('fmt=') ? t.baseUrl : `${t.baseUrl}&fmt=vtt`;
           ytSubs.push({
             id: `nk_yt_sub_${cleanVid}_${mappedLang}_${idx}`,
@@ -4510,6 +4731,8 @@ const SEARCH_GENRE_MAP = {
   korean: { lang: 'ko' },
   bollywood: { lang: 'hi' },
   hindi: { lang: 'hi' },
+  tamil: { lang: 'ta' },
+  kollywood: { lang: 'ta' },
   dystopia: { keyword: '4565|12190' },
   'post-apocalyptic': { keyword: '4458|12332|359337' },
   biography: { keyword: '5565|360939' },
@@ -6312,7 +6535,16 @@ const LANGUAGE_PROFILES = {
     short: 'HI',
     subCodes: ['hin', 'hi'],
     flags: ['🇮🇳'],
-    tokenRe: /\b(hin|hindi)\b/i
+    tokenRe: /\b(hin|hindi)\b/i,
+    scriptRe: /[\u0900-\u097F]/
+  },
+  ta: {
+    label: 'Tamil',
+    short: 'TA',
+    subCodes: ['tam', 'ta'],
+    flags: ['🇱🇰'],
+    tokenRe: /\b(tam|tamil)\b/i,
+    scriptRe: /[\u0B80-\u0BFF]/
   },
   ja: {
     label: 'Japanese',
@@ -6365,29 +6597,73 @@ const LANGUAGE_PROFILES = {
   }
 };
 
-function detectLangsInText(str = '', { flagsOnly = false } = {}) {
+const DYNAMIC_LANG_PROFILE_CACHE = new Map();
+
+function getLanguageProfile(code = '') {
+  const c = String(code || '').trim().toLowerCase();
+  if (!c || c === 'any') return null;
+  if (LANGUAGE_PROFILES[c]) return LANGUAGE_PROFILES[c];
+  if (!ISO_639_1_TO_2[c]) return null;
+  if (DYNAMIC_LANG_PROFILE_CACHE.has(c)) return DYNAMIC_LANG_PROFILE_CACHE.get(c);
+
+  const iso2 = ISO_639_1_TO_2[c];
+  const iso2t = ISO_639_2T_ALIASES[c];
+  const label = getIsoLangLabel(c);
+  const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tokens = [iso2];
+  if (iso2t && iso2t !== iso2) tokens.push(iso2t);
+  if (escapedLabel && escapedLabel.toLowerCase() !== c && escapedLabel.toLowerCase() !== iso2) {
+    tokens.push(escapedLabel);
+  }
+  const subCodes = iso2t && iso2t !== iso2 ? [iso2, iso2t, c] : [iso2, c];
+  const prof = {
+    label,
+    short: c.toUpperCase(),
+    subCodes,
+    flags: [],
+    tokenRe: new RegExp(`\\b(${tokens.join('|')})\\b`, 'i'),
+    scriptRe: ISO_639_1_SCRIPTS[c] || null
+  };
+  DYNAMIC_LANG_PROFILE_CACHE.set(c, prof);
+  return prof;
+}
+
+function detectLangsInText(str = '', { flagsOnly = false, targetLang = '' } = {}) {
   const found = [];
   if (!str) return found;
+  const hasNonHindiIndianLang = !flagsOnly && (
+    /\b(tam|tamil|tel|telugu|mal|malayalam|kan|kannada|ben|bengali|pan|punjabi|mar|marathi|guj|gujarati)\b/i.test(str) ||
+    /[\u0B80-\u0DFF\u0980-\u0AFF]/.test(str)
+  );
   for (const [code, prof] of Object.entries(LANGUAGE_PROFILES)) {
-    const hasFlag = prof.flags.some(f => str.includes(f));
+    const hasFlag = prof.flags.some(f => str.includes(f)) && !(code === 'hi' && hasNonHindiIndianLang);
     const hasToken = !flagsOnly && prof.tokenRe.test(str);
-    if (hasFlag || hasToken) found.push(code);
+    const hasScript = !flagsOnly && prof.scriptRe && prof.scriptRe.test(str);
+    if (hasFlag || hasToken || hasScript) found.push(code);
   }
   if (!flagsOnly && /[А-Яа-яЁё]/.test(str) && !found.includes('ru')) {
     found.push('ru');
   }
   if (
     ['🇨🇳', '🇹🇼', '🇭🇰'].some(f => str.includes(f)) ||
-    (!flagsOnly && /\b(?:chi|zho|zh-cn|zh-tw|mandarin|cantonese|chinese)\b/i.test(str))
+    (!flagsOnly && /\b(?:chi|zho|zh-cn|zh-tw|mandarin|cantonese|chinese)\b/i.test(str)) ||
+    (!flagsOnly && /[\u4E00-\u9FFF]/.test(str))
   ) {
     if (!found.includes('zh')) found.push('zh');
+  }
+  if (targetLang && targetLang !== 'any' && !LANGUAGE_PROFILES[targetLang] && !found.includes(targetLang) && !flagsOnly) {
+    const dynProf = getLanguageProfile(targetLang);
+    if (dynProf && (dynProf.tokenRe.test(str) || (dynProf.scriptRe && dynProf.scriptRe.test(str)))) {
+      found.push(targetLang);
+    }
   }
   return found;
 }
 
 function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = 'dub_or_orig') {
-  const cleanPref = SUPPORTED_PREF_LANGS.includes(prefLang) ? prefLang : 'en';
+  const cleanPref = isValidPrefLang(prefLang) ? prefLang : 'en';
   const cleanDubPref = SUPPORTED_DUB_PREFS.includes(dubPref) ? dubPref : 'dub_or_orig';
+  const prefProf = cleanPref !== 'any' ? getLanguageProfile(cleanPref) : null;
 
   const lines = String(fullText || '').split(/\r?\n/);
   const hasExplicitSubLine = lines.some(l => l.includes('💬'));
@@ -6401,7 +6677,7 @@ function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = '
       l.includes('🎙️') ||
       l.includes('🎙') ||
       (hasExplicitSubLine && l.includes('🌐')) ||
-      (l.includes('🔊') && detectLangsInText(l, { flagsOnly: true }).length > 0)
+      (l.includes('🔊') && detectLangsInText(l, { flagsOnly: true, targetLang: cleanPref }).length > 0)
     ) {
       micLines.push(l);
     } else {
@@ -6409,31 +6685,44 @@ function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = '
     }
   }
 
-  // 1. Subtitle language detection (explicit 💬 lines + inline subtitle clauses like EngSub / Sub (Rus Eng))
+  // 1. Subtitle language detection (explicit 💬 lines + inline subtitle clauses like EngSub / TamSub / Sub (Rus Eng))
   const otherText = otherLines.join('\n');
   const subClauses = otherText.match(/\b(?:multi[\s.-]*subs?|multiple\s+subtitles?|subtitles?|subs?)\s*(?:\([^)]*\)|[:\/-][^|\[\]\n]*)?/gi) || [];
-  const combinedSubText = `${subLines.join('\n')}\n${subClauses.join(' ')}`;
-  const detectedSubLangs = detectLangsInText(combinedSubText);
+  const inlineSubMatches = otherText.match(/\b(?:eng|en|english|spa|fre|ger|ita|por|rus|ara|tur|hin|tam|tamil|tel|telugu|mal|malayalam|ben|bengali|kan|kannada|pan|punjabi|jpn|kor)[\s._-]*subs?\b/gi) || [];
+  const combinedSubText = `${subLines.join('\n')}\n${subClauses.join(' ')}\n${inlineSubMatches.join(' ')}`;
+  const detectedSubLangs = detectLangsInText(combinedSubText, { targetLang: cleanPref });
   if (/\b(eng|en|english)[\s._-]*subs?\b|\besubs?\b/i.test(fullText) && !detectedSubLangs.includes('en')) {
     detectedSubLangs.push('en');
+  }
+  if (prefProf && cleanPref !== 'en') {
+    const dynEscLabel = prefProf.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const dynSubRe = new RegExp(`\\b(?:${prefProf.subCodes[0]}|${cleanPref}|${dynEscLabel})[\\s._-]*subs?\\b`, 'i');
+    if (dynSubRe.test(fullText) && !detectedSubLangs.includes(cleanPref)) {
+      detectedSubLangs.push(cleanPref);
+    }
   }
 
   // 2. Audio language detection (strictly prefer 🎙️ line when present; otherwise strip subtitle clauses)
   const micText = micLines.join('\n');
-  let micLangs = detectLangsInText(micText, { flagsOnly: true });
+  let micLangs = detectLangsInText(micText, { flagsOnly: true, targetLang: cleanPref });
   if (micLangs.length === 0 && micText) {
-    micLangs = detectLangsInText(micText, { flagsOnly: false });
+    micLangs = detectLangsInText(micText, { flagsOnly: false, targetLang: cleanPref });
   }
   const hasAuthoritativeMic = micLangs.length > 0;
 
-  const sanitizedAudioText = otherText
+  let sanitizedAudioText = otherText
     .replace(/\b(?:multi[\s.-]*subs?|multiple\s+subtitles?|subtitles?|subs?)\s*(?:\([^)]*\)|[:\/-][^|\[\]\n]*)?/gi, ' ')
-    .replace(/\b(?:eng|en|english|spa|fre|ger|ita|por|rus|ara|tur|hin|jpn|kor)[\s._-]*subs?\b/gi, ' ')
+    .replace(/\b(?:eng|en|english|spa|fre|ger|ita|por|rus|ara|tur|hin|tam|tamil|tel|telugu|mal|malayalam|ben|bengali|kan|kannada|pan|punjabi|jpn|kor)[\s._-]*subs?\b/gi, ' ')
     .replace(/\besubs?\b/gi, ' ');
+
+  if (prefProf && cleanPref !== 'any') {
+    const dynEscLabel = prefProf.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    sanitizedAudioText = sanitizedAudioText.replace(new RegExp(`\\b(?:${prefProf.subCodes[0]}|${cleanPref}|${dynEscLabel})[\\s._-]*subs?\\b`, 'gi'), ' ');
+  }
 
   const detectedAudioLangs = hasAuthoritativeMic
     ? micLangs
-    : detectLangsInText(sanitizedAudioText, { flagsOnly: false });
+    : detectLangsInText(sanitizedAudioText, { flagsOnly: false, targetLang: cleanPref });
 
   const isMultiAudio = hasAuthoritativeMic
     ? detectedAudioLangs.length >= 2
@@ -6450,9 +6739,8 @@ function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = '
 
   const hasPrefSub = cleanPref === 'any' ? hasMultiSubs : detectedSubLangs.includes(cleanPref);
   const nonEnNonJaAudio = detectedAudioLangs.filter(c => c !== 'en' && c !== 'ja');
-  const explicitForeignDubHint = /\b(latino|castellano|dublado|vostfr|german|deutsch|french|vff|vfq|truefrench|italian|italiano|russian|hindi|turkish|polish|lektor|arabic)\b/i.test(sanitizedAudioText || fullText);
+  const explicitForeignDubHint = /\b(latino|castellano|dublado|vostfr|german|deutsch|french|vff|vfq|truefrench|italian|italiano|russian|hindi|tamil|telugu|malayalam|kannada|bengali|punjabi|turkish|polish|lektor|arabic)\b/i.test(sanitizedAudioText || fullText);
 
-  const prefProf = LANGUAGE_PROFILES[cleanPref] || null;
   const hasPrefLang = cleanPref === 'any'
     ? true
     : hasAuthoritativeMic
@@ -6465,7 +6753,7 @@ function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = '
 
   const nonPrefAudioLangs = detectedAudioLangs.filter(c => c !== cleanPref);
   const hasOtherForeignAudioOnly = cleanPref !== 'any' && nonPrefAudioLangs.length > 0 && !hasPrefLang;
-  const isOrigSingleLangWithPrefSub = hasOtherForeignAudioOnly && nonPrefAudioLangs.length === 1 && ['ja', 'ko', 'hi'].includes(nonPrefAudioLangs[0]) && hasPrefSub && !isDubbed && !isHeavyRuPack;
+  const isOrigSingleLangWithPrefSub = hasOtherForeignAudioOnly && nonPrefAudioLangs.length === 1 && ['ja', 'ko', 'hi', 'ta', 'te', 'ml', 'kn', 'bn'].includes(nonPrefAudioLangs[0]) && hasPrefSub && !isDubbed && !isHeavyRuPack;
 
   let langScoreDelta = 0;
   if (cleanPref === 'any') {
@@ -6530,9 +6818,10 @@ function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = '
   }
 
   const prefShort = prefProf ? prefProf.short : 'MULTI';
-  const audioShorts = detectedAudioLangs.map(c => LANGUAGE_PROFILES[c]?.short || c.toUpperCase());
+  const audioShorts = detectedAudioLangs.map(c => getLanguageProfile(c)?.short || c.toUpperCase());
   let langBadge = '';
   let langKey = 'std';
+  const hasPrefMatch = Boolean(cleanPref === 'any' || hasPrefLang || hasPrefSub);
 
   if (isOrigSingleLangWithPrefSub) {
     langBadge = `💬 ${audioShorts[0]} Audio • ${prefShort} Subs`;
@@ -6571,7 +6860,7 @@ function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = '
     langKey = `${cleanPref}_std`;
   }
 
-  return { langScoreDelta, langBadge, langKey };
+  return { langScoreDelta, langBadge, langKey, hasPrefMatch, hasPrefLang, hasPrefSub, isHeavyRuPack };
 }
 
 function extractCinemaBadges(text = '') {
@@ -6698,13 +6987,16 @@ function optimizeAndRankStreams(rawStreams, userConfig = DEFAULT_USER_CONFIG, ty
     } else if (isDv || isHdr) {
       qualBonus += 100;
     }
-    const camPenalty = isCamOrScreener ? -50000 : 0;
+    const camPenalty = isCamOrScreener ? -500000 : 0;
 
     // Extract Home Cinema Badges (Audio/Video/Edition) & Language/Dubbing Priority
     const badgesObj = extractCinemaBadges(fullStreamText);
-    const { langScoreDelta, langBadge, langKey } = analyzeStreamLanguageAndDub(fullStreamText, prefLang, dubPref);
+    const { langScoreDelta, langBadge, langKey, hasPrefMatch, hasPrefLang, hasPrefSub, isHeavyRuPack } = analyzeStreamLanguageAndDub(fullStreamText, prefLang, dubPref);
     const cinemaHighlights = [...badgesObj.video, ...badgesObj.audio, ...badgesObj.edition];
     const cinemaTag = cinemaHighlights.length > 0 ? ` • ${cinemaHighlights.slice(0, 3).join(' ')}` : '';
+    const prefTierBoost = (prefLang !== 'any' && !isHeavyRuPack)
+      ? (hasPrefLang ? 250000 : (hasPrefSub ? 120000 : 0))
+      : 0;
 
     // Calculate Speed & Buffer-Free Score
     let speedScore = 0;
@@ -6714,7 +7006,7 @@ function optimizeAndRankStreams(rawStreams, userConfig = DEFAULT_USER_CONFIG, ty
     let isBufferRisk = false;
 
     if (isDebrid && isDebridCached) {
-      speedScore = 200000 + qualBonus - (sizeGB * 0.1) + langScoreDelta + camPenalty;
+      speedScore = 200000 + prefTierBoost + qualBonus - (sizeGB * 0.1) + langScoreDelta + camPenalty;
       speedBadge = isCamOrScreener
         ? '⚠️ [CAM • INSTANT CDN]'
         : (debridProvider === 'Real-Debrid' ? '🚀 [RD+ INSTANT • 0 BUFFER]' : '🚀 [INSTANT CDN • 0 BUFFER]');
@@ -6722,19 +7014,19 @@ function optimizeAndRankStreams(rawStreams, userConfig = DEFAULT_USER_CONFIG, ty
         ? 'Theater recording (CAM/TS) — lower visual & audio quality'
         : `⚡ ${debridProvider} Instant Cached Cloud Stream`;
     } else if (isDebrid) {
-      speedScore = 95000 + qualBonus - (sizeGB * 0.1) + langScoreDelta + camPenalty;
+      speedScore = 95000 + prefTierBoost + qualBonus - (sizeGB * 0.1) + langScoreDelta + camPenalty;
       speedBadge = isCamOrScreener ? '⚠️ [CAM • RD CLOUD]' : '☁️ [RD CLOUD DOWNLOAD]';
       recommendation = isCamOrScreener
         ? 'Theater recording (CAM/TS) — lower visual & audio quality'
         : `⚡ ${debridProvider} Cloud Cache Download`;
     } else if (isDirectHttp) {
-      speedScore = 80000 + qualBonus - (sizeGB * 0.1) + langScoreDelta + camPenalty;
+      speedScore = 80000 + prefTierBoost + qualBonus - (sizeGB * 0.1) + langScoreDelta + camPenalty;
       speedBadge = isCamOrScreener ? '⚠️ [CAM • DIRECT HTTP]' : '🌐 [DIRECT HTTP • INSTANT]';
       recommendation = isCamOrScreener
         ? 'Theater recording (CAM/TS) — lower visual & audio quality'
         : 'Direct HTTP/HTTPS stream • Zero P2P swarm required';
     } else if (!hasSeederInfo) {
-      speedScore = 500 + Math.round(qualBonus * 0.25) + langScoreDelta + camPenalty;
+      speedScore = 500 + prefTierBoost + Math.round(qualBonus * 0.25) + langScoreDelta + camPenalty;
       speedBadge = isCamOrScreener ? '⚠️ [CAM / LOW QUALITY]' : '🔗 [STREAM READY]';
       recommendation = isCamOrScreener
         ? 'Theater recording (CAM/TS) — lower visual & audio quality'
@@ -6757,7 +7049,7 @@ function optimizeAndRankStreams(rawStreams, userConfig = DEFAULT_USER_CONFIG, ty
         const seederPoints = seeders * 12;
         const sizePenalty = seeders < 50 ? (sizeGB * 8) : (sizeGB * 2);
 
-        speedScore = ((seederPoints - sizePenalty) * qualityWeight) + langScoreDelta + Math.round(qualBonus * 0.2) + camPenalty;
+        speedScore = ((seederPoints - sizePenalty) * qualityWeight) + prefTierBoost + langScoreDelta + Math.round(qualBonus * 0.2) + camPenalty;
 
         if (isCamOrScreener) {
           speedBadge = `⚠️ [CAM / THEATER RIP • ${seeders} 👤]`;
@@ -6824,6 +7116,7 @@ function optimizeAndRankStreams(rawStreams, userConfig = DEFAULT_USER_CONFIG, ty
       _seeders: seeders,
       _isDead: isDead,
       _isBufferRisk: isBufferRisk,
+      _hasPrefMatch: hasPrefMatch,
       name: `${speedBadge}\n${cleanAddonName}${sourceSuffix} • ${langBadge}${cinemaTag}`,
       title: `${title}${title ? '\n' : ''}🗣️ Audio & Subs: ${langBadge}\n🎬 Cinema Format: ${cinemaHighlights.join(' | ') || 'Standard Digital'}\n🛡️ NightKnight Buffer Shield: ${recommendation}`
     });
@@ -6838,7 +7131,18 @@ function optimizeAndRankStreams(rawStreams, userConfig = DEFAULT_USER_CONFIG, ty
 
   activeStreams.sort((a, b) => b._speedScore - a._speedScore);
 
-  return activeStreams.map(({ _speedScore, _seeders, _isDead, _isBufferRisk, ...clean }) => clean);
+  const prefProf = (prefLang && prefLang !== 'any') ? getLanguageProfile(prefLang) : null;
+  const anyPrefMatch = !prefProf || activeStreams.some(s => s._hasPrefMatch);
+
+  return activeStreams.map(({ _speedScore, _seeders, _isDead, _isBufferRisk, _hasPrefMatch, ...clean }) => {
+    if (!anyPrefMatch && prefProf) {
+      return {
+        ...clean,
+        title: `${clean.title}\n⚠️ Language Note: No ${prefProf.label} audio or embedded subs found for this title — showing available streams instead`
+      };
+    }
+    return clean;
+  });
 }
 
 function encodeBase64Json(obj) {
@@ -6887,7 +7191,14 @@ function doesStreamMatchSeriesEpisode(s, reqSeason, reqEpisode) {
     .replace(/\[[a-f0-9]{6,8}\]/gi, ' ')
     .replace(/\b(?:2160p|1080p|720p|480p|576p|x264|x265|h264|h265|10bit|10-bit|8bit|aac\d*(?:\.\d)?|ddp?\d(?:\.\d)?|ac3|eac3|dts|opus|flac|av1|hevc|avc)\b/gi, ' ');
 
-  // 1. Multi-episode range check (e.g. S01E01-E04 or 01-12)
+  // 1. Multi-episode range check (e.g. S01E01-E04 or E01-E04)
+  const sxeRangeM = clean.match(/\bS(\d{1,2})\s*[._-]?\s*E(\d{1,3})\s*[-~]\s*(?:S\d{1,2}\s*[._-]?\s*)?E?(\d{1,3})\b/i);
+  if (sxeRangeM) {
+    const rSeason = parseInt(sxeRangeM[1], 10);
+    const rStart = parseInt(sxeRangeM[2], 10);
+    const rEnd = parseInt(sxeRangeM[3], 10);
+    return rSeason === reqSeason && reqEpisode >= rStart && reqEpisode <= rEnd;
+  }
   const rangeM = clean.match(/\bE(\d{1,3})\s*[-~]\s*E?(\d{1,3})\b/i);
   if (rangeM) {
     const rStart = parseInt(rangeM[1], 10);
@@ -6929,12 +7240,23 @@ function doesStreamMatchSeriesEpisode(s, reqSeason, reqEpisode) {
   return true;
 }
 
+function doesStreamMatchMovieYear(s, expectedYear) {
+  const y = Number(expectedYear || 0);
+  if (!Number.isFinite(y) || y < 1900 || y > 2035) return true;
+  const firstLine = String(s.title || s.description || '').split(/\r?\n/)[0] || '';
+  const text = `${String(s.behaviorHints?.filename || '')} ${firstLine}`;
+  const matches = Array.from(text.matchAll(/(?:^|[\s._\-\[\(])(19\d{2}|20[0-3]\d)(?:[\s._\-\]\).]|$)/g)).map(m => parseInt(m[1], 10));
+  if (matches.length === 0) return true;
+  return matches.some(found => Math.abs(found - y) <= 1);
+}
+
 async function verifyTopRdStreams(streams, maxProbe = 12) {
   if (!Array.isArray(streams) || streams.length === 0) return [];
 
   let probedCount = 0;
   const probeOne = async (st) => {
     if (!st || !st.url || !/^https?:\/\//i.test(st.url)) return { st, alive: true };
+    if (!isSafeUpstream(st.url)) return { st, alive: false };
     // Never probe ElfHosted/Meteor RD unrestrict proxies from Cloudflare Worker IP:
     // hitting /playback/ from Worker IP triggers "Opened on a different connection" IP locks and RD rate limits.
     if (/(?:stremthru|comet|jackettio)\.elfhosted\.com|meteorfortheweebs\.midnightignite\.me/i.test(st.url)) {
@@ -6946,9 +7268,8 @@ async function verifyTopRdStreams(streams, maxProbe = 12) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 3000);
     try {
-      const res = await fetch(st.url, {
+      const res = await safeFetchNoPrivateRedirects(st.url, {
         method: 'HEAD',
-        redirect: 'follow',
         headers: { 'User-Agent': 'Stremio/4.4.168' },
         signal: ctrl.signal
       });
@@ -6965,7 +7286,10 @@ async function verifyTopRdStreams(streams, maxProbe = 12) {
         return { st, alive: false };
       }
       return { st, alive: true };
-    } catch (_) {
+    } catch (err) {
+      if (err && /Blocked unsafe/i.test(String(err.message))) {
+        return { st, alive: false };
+      }
       return { st, alive: true };
     } finally {
       clearTimeout(timer);
@@ -7056,7 +7380,7 @@ function mergeScraperResults(settledList, activeRdToken, dedupedMap) {
 
 async function fetchScraperStreams(label, url, timeoutMs = 5200) {
   try {
-    const res = await fetch(url, {
+    const res = await safeFetchNoPrivateRedirects(url, {
       headers: { 'User-Agent': 'Stremio/4.4.168' },
       signal: AbortSignal.timeout(timeoutMs)
     });
@@ -7301,6 +7625,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
     let imdbTarget = id;
     let tmdbTargetId = null;
     let targetTitle = '';
+    let targetYear = 0;
 
     if (id.startsWith('tmdb:')) {
       if (type === 'movie') {
@@ -7308,6 +7633,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
         const movieData = await fetchTmdb(`/movie/${tmdbTargetId}`, { append_to_response: 'external_ids' });
         imdbTarget = movieData.external_ids?.imdb_id || movieData.imdb_id;
         targetTitle = movieData.title || '';
+        targetYear = movieData.release_date ? parseInt(movieData.release_date.slice(0, 4), 10) : 0;
       } else {
         const parts = id.replace('tmdb:', '').split(':');
         tmdbTargetId = parts[0];
@@ -7329,6 +7655,9 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
       if (match) {
         tmdbTargetId = String(match.id);
         targetTitle = match.title || match.name || '';
+        if (type === 'movie' && match.release_date) {
+          targetYear = parseInt(match.release_date.slice(0, 4), 10) || 0;
+        }
       }
     }
 
@@ -7462,7 +7791,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
           sortCached: [['quality', true], ['size', true]],
           sortUncached: [['seeders', true]],
           forceCacheNextEpisode: false,
-          priotizeLanguages: ['english'],
+          priotizeLanguages: [prefLang === 'any' ? 'english' : (getLanguageProfile(prefLang)?.label?.toLowerCase() || 'english')],
           indexerTimeoutSec: 5,
           metaLanguage: '',
           enableMediaFlow: false,
@@ -7501,15 +7830,22 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
       }
     }
 
-    // Filter out wrong season/episode files on series requests (e.g. [7x23] showing up in 1x1)
+    // Fail-closed episode filter on series requests (e.g. drop [7x23] showing up in 1x1)
     const epMatch = String(imdbTarget || id || '').match(/:(\d+):(\d+)$/);
     if (type === 'series' && epMatch) {
       const reqSeason = parseInt(epMatch[1], 10);
       const reqEpisode = parseInt(epMatch[2], 10);
       const epFiltered = rawStreams.filter(st => doesStreamMatchSeriesEpisode(st, reqSeason, reqEpisode));
-      if (epFiltered.length > 0) {
-        rawStreams = epFiltered;
+      if (epFiltered.length < rawStreams.length) {
+        console.log(`[StreamFilter] Dropped ${rawStreams.length - epFiltered.length} mismatched episode stream(s) for ${imdbTarget || id}`);
       }
+      rawStreams = epFiltered;
+    } else if (type === 'movie' && targetYear > 0) {
+      const yearFiltered = rawStreams.filter(st => doesStreamMatchMovieYear(st, targetYear));
+      if (yearFiltered.length < rawStreams.length) {
+        console.log(`[StreamFilter] Dropped ${rawStreams.length - yearFiltered.length} mismatched year stream(s) for ${targetTitle} (${targetYear})`);
+      }
+      rawStreams = yearFiltered;
     }
 
     UPSTREAM_HEALTH.at = new Date().toISOString();
@@ -7838,8 +8174,8 @@ function computeSubtitleSyncScore(subFileName = '', streamFilename = '') {
 
 function sortSubtitlesByPrefLang(subs = [], prefLang = 'en') {
   if (!Array.isArray(subs) || subs.length === 0) return [];
-  const cleanPref = SUPPORTED_PREF_LANGS.includes(prefLang) ? prefLang : 'en';
-  const prefCodes = LANGUAGE_PROFILES[cleanPref]?.subCodes || [];
+  const cleanPref = isValidPrefLang(prefLang) ? prefLang : 'en';
+  const prefCodes = getLanguageProfile(cleanPref)?.subCodes || [];
   const enCodes = LANGUAGE_PROFILES.en.subCodes;
 
   const ranked = subs.map((sub, idx) => {
@@ -7983,16 +8319,79 @@ async function fetchOpenSubtitlesRest(type, cleanId, osLangCode = '', videoHash 
   }
 }
 
+async function fetchSubdlSubtitles(type, cleanId, prefLang = 'en', apiKey = '', filename = '') {
+  const key = String(apiKey || '').trim();
+  if (!key) return [];
+  try {
+    const parts = String(cleanId || '').split(':');
+    const imdbBase = parts[0];
+    if (!/^tt\d+$/.test(imdbBase)) return [];
+
+    const reqSeason = parts[1] ? parseInt(parts[1], 10) : 0;
+    const reqEpisode = parts[2] ? parseInt(parts[2], 10) : 0;
+    const qp = new URLSearchParams({
+      api_key: key,
+      imdb_id: imdbBase,
+      type: type === 'series' ? 'tv' : 'movie',
+      subs_per_page: '20',
+      unpack: '1'
+    });
+    if (type === 'series' && reqSeason > 0) qp.set('season_number', String(reqSeason));
+    if (type === 'series' && reqEpisode > 0) qp.set('episode_number', String(reqEpisode));
+    if (prefLang && prefLang !== 'any') qp.set('languages', prefLang.toUpperCase());
+
+    const res = await fetch(`https://api.subdl.com/api/v1/subtitles?${qp.toString()}`, {
+      signal: AbortSignal.timeout(3000)
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const subs = Array.isArray(data?.subtitles) ? data.subtitles : [];
+    const out = [];
+
+    for (const item of subs) {
+      if (!item) continue;
+      const langCode = normalizeSubLangToIso639_2(item.lang || item.language || prefLang || 'eng');
+      const releaseName = String(item.name || item.release_name || '');
+      const syncScore = filename ? computeSubtitleSyncScore(releaseName, filename) : 0;
+      const files = Array.isArray(item.unpack_files) ? item.unpack_files : [];
+      const directFile = files.find(f => typeof f === 'string' && /\.(?:srt|vtt)$/i.test(f)) || '';
+      let rawUrl = directFile || String(item.url || '');
+      if (!rawUrl || /\.zip$/i.test(rawUrl)) continue;
+      if (rawUrl.startsWith('/')) rawUrl = `https://dl.subdl.com${rawUrl}`;
+      else if (!/^https?:\/\//i.test(rawUrl)) rawUrl = `https://dl.subdl.com/${rawUrl.replace(/^\/+/, '')}`;
+
+      out.push({
+        url: rawUrl,
+        lang: langCode,
+        _hashMatch: false,
+        _syncScore: syncScore,
+        _fileName: releaseName,
+        _downloads: Number(item.downloads || 0),
+        _subFormat: rawUrl.toLowerCase().endsWith('.vtt') ? 'vtt' : 'srt'
+      });
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
 async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USER_CONFIG, rootUrl = '') {
   if (type !== 'movie' && type !== 'series' && type !== 'channel') return [];
 
-  const prefLang = (userConfig && typeof userConfig === 'object' && SUPPORTED_PREF_LANGS.includes(userConfig.prefLang))
+  const prefLang = (userConfig && typeof userConfig === 'object' && isValidPrefLang(userConfig.prefLang))
     ? userConfig.prefLang
     : 'en';
   const subMode = (userConfig && typeof userConfig === 'object' && SUPPORTED_SUB_MODES.includes(userConfig.subMode))
     ? userConfig.subMode
     : 'all';
-  const cacheKey = `subtitles:v5:${type}:${id}:${extraStr}:${prefLang}:${subMode}:${rootUrl ? 'r' : 'n'}`;
+  const subdlApiKey = (userConfig && typeof userConfig === 'object' && typeof userConfig.subdlApiKey === 'string')
+    ? userConfig.subdlApiKey.trim()
+    : '';
+  const subdlKeyHash = subdlApiKey
+    ? crypto.createHash('sha256').update(subdlApiKey).digest('hex').slice(0, 12)
+    : 'none';
+  const cacheKey = `subtitles:v5:${type}:${id}:${extraStr}:${prefLang}:${subMode}:${subdlKeyHash}:${rootUrl ? 'r' : 'n'}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
@@ -8057,12 +8456,12 @@ async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USE
   }
 
   const cleanId = imdbTarget;
-  const prefCodes = LANGUAGE_PROFILES[prefLang]?.subCodes || [];
+  const prefCodes = getLanguageProfile(prefLang)?.subCodes || [];
   const osLangParam = (prefLang !== 'any' && prefCodes[0]) ? prefCodes[0] : 'eng';
   const { videoHash, videoSize, filename, encodedExtra } = parseSubtitleExtra(extraStr);
   const hasVideoHash = Boolean(videoHash && /^[a-f0-9]{16}$/i.test(videoHash));
 
-  // 1. Query OpenSubtitles v3 + REST API (both metadata & moviehash when available) in parallel
+  // 1. Query OpenSubtitles v3 + REST API + optional SubDL in parallel
   const v3Promises = [];
   if (encodedExtra && subMode !== 'signs_only') {
     v3Promises.push(fetchOpenSubtitlesV3(`https://opensubtitles-v3.strem.io/subtitles/${effectiveType}/${cleanId}/${encodedExtra}.json`, hasVideoHash, filename));
@@ -8074,11 +8473,15 @@ async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USE
   const hashRestPromise = hasVideoHash
     ? fetchOpenSubtitlesRest(effectiveType, cleanId, osLangParam, videoHash, videoSize)
     : Promise.resolve([]);
+  const subdlPromise = (subdlApiKey && subMode !== 'signs_only')
+    ? fetchSubdlSubtitles(effectiveType, cleanId, prefLang, subdlApiKey, filename)
+    : Promise.resolve([]);
 
-  const [v3Results, initialRestSubs, hashRestSubs] = await Promise.all([
+  const [v3Results, initialRestSubs, hashRestSubs, subdlSubs] = await Promise.all([
     Promise.allSettled(v3Promises),
     restPromise,
-    hashRestPromise
+    hashRestPromise,
+    subdlPromise
   ]);
 
   let collectedV3 = [];
@@ -8140,8 +8543,8 @@ async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USE
   }
 
   // 4. Identify & prepare dedicated Signs & Forced tracks (SRT forced OR validated ASS Signs & Songs converted to SRT)
-  const langLabel = (prefLang !== 'any' && LANGUAGE_PROFILES[prefLang]?.short)
-    ? LANGUAGE_PROFILES[prefLang].short
+  const langLabel = (prefLang !== 'any' && getLanguageProfile(prefLang)?.short)
+    ? getLanguageProfile(prefLang).short
     : 'EN';
 
   let candidateSigns = restSubs.filter(s => s._foreignOnly || s._isSignsNamed);
@@ -8203,9 +8606,10 @@ async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USE
     return formattedSigns;
   }
 
-  // 5. Merge regular SRT/V3 subtitles (excluding raw .ass URLs that fail on TV players)
+  // 5. Merge regular SRT/V3/SubDL subtitles (excluding raw .ass URLs that fail on TV players)
   const regularPool = [
     ...collectedV3,
+    ...(Array.isArray(subdlSubs) ? subdlSubs : []),
     ...restSubs.filter(s => s._subFormat !== 'ass' && s._subFormat !== 'ssa')
   ];
   const dedupedMap = new Map();
@@ -8247,6 +8651,7 @@ export async function handleRequest(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -8308,31 +8713,23 @@ export async function handleRequest(req, res) {
     }
   }
 
-  // Compute dynamic rootUrl & baseUrl from request headers
-  const proto = req.headers['x-forwarded-proto'] || 'http';
-  const host = req.headers.host || `${HOST}:${PORT}`;
-  const rootUrl = `${proto}://${host}`;
+  // Compute validated rootUrl & baseUrl (allow PUBLIC_ORIGIN override; reject malformed Host headers)
+  const rawProto = String(req.headers['x-forwarded-proto'] || 'http').toLowerCase();
+  const proto = rawProto === 'https' ? 'https' : 'http';
+  const rawHost = String(req.headers.host || '').trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) ? rawHost : `${HOST}:${PORT}`;
+  const publicOrigin = (process.env.PUBLIC_ORIGIN || '').trim().replace(/\/+$/, '');
+  const rootUrl = (publicOrigin && /^https?:\/\/[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(publicOrigin))
+    ? publicOrigin
+    : `${proto}://${safeHost}`;
   const baseUrl = configSegment ? `${rootUrl}/${configSegment}` : rootUrl;
 
+  return await TMDB_KEY_STORE.run(userConfig.tmdbApiKey || '', async () => {
   try {
     recordClient(req, userConfig, pathname);
 
     // Drop legacy Vercel telemetry paths cleanly
     if (pathname.startsWith('/_vercel')) {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
-
-    // Fast-path telemetry ping for requests served straight from Cloudflare Edge Cache
-    if (req.headers['x-cf-edge-only'] === '1') {
-      if (pathname === '/manifest.json') STATS.manifestRequests++;
-      else if (pathname.startsWith('/stream/')) STATS.streamRequests++;
-      else if (pathname.startsWith('/subtitles/')) STATS.subtitleRequests = (STATS.subtitleRequests || 0) + 1;
-      else if (pathname.startsWith('/catalog/')) STATS.catalogRequests++;
-      else if (pathname.startsWith('/meta/')) STATS.metaRequests++;
-      STATS.estimatedInstalls = Math.max(STATS.estimatedInstalls, STATS.uniqueClients ? STATS.uniqueClients.size : 0);
-      persistStats();
       res.writeHead(204);
       res.end();
       return;
@@ -8373,10 +8770,15 @@ export async function handleRequest(req, res) {
     if (pathname === '/api/health') {
       res.setHeader('Cache-Control', 'no-store, max-age=0');
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      const isDegraded = Boolean(UPSTREAM_HEALTH.lastStatus && UPSTREAM_HEALTH.lastStatus >= 400);
       res.end(JSON.stringify({
         version: ADDON_VERSION,
-        status: 'online',
-        upstream: UPSTREAM_HEALTH
+        status: isDegraded ? 'degraded' : 'online',
+        upstream: {
+          lastStatus: UPSTREAM_HEALTH.lastStatus,
+          lastStreams: UPSTREAM_HEALTH.lastStreams,
+          at: UPSTREAM_HEALTH.at
+        }
       }));
       return;
     }
@@ -8418,6 +8820,17 @@ export async function handleRequest(req, res) {
     if (pathname === '/api/stats') {
       res.setHeader('Cache-Control', 'no-store, max-age=0');
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      const requiredStatsToken = (process.env.STATS_API_TOKEN || '').trim();
+      if (requiredStatsToken) {
+        const authHdr = String(req.headers.authorization || '').trim();
+        const xToken = String(req.headers['x-stats-token'] || '').trim();
+        const supplied = authHdr.toLowerCase().startsWith('bearer ') ? authHdr.slice(7).trim() : xToken;
+        if (supplied !== requiredStatsToken) {
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+      }
       const totalActive = STATS.uniqueClients ? STATS.uniqueClients.size : 0;
       const rdCount = STATS.rdClients ? STATS.rdClients.size : 0;
       const freeCount = STATS.freeClients ? STATS.freeClients.size : 0;
@@ -8445,6 +8858,9 @@ export async function handleRequest(req, res) {
       const topMovies = Object.values(STATS.popularMovies || {}).sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 10);
       const topSeries = Object.values(STATS.popularSeries || {}).sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 10);
       const topChannels = Object.values(STATS.popularChannels || {}).sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 10);
+      const publicRecentActivity = RECENT_ACTIVITY.slice(0, 10).map(({ client: _dropClient, ...ev }) => ev);
+      const todayUtc = new Date().toISOString().slice(0, 10);
+      const dailyDynamicRequests = STATS.dailyDate === todayUtc ? (STATS.dailyDynamicRequests || 0) : 0;
 
       res.end(JSON.stringify({
         addon: 'NightKnight Cinema',
@@ -8465,7 +8881,7 @@ export async function handleRequest(req, res) {
           realDebridStreams: STATS.rdStreamRequests || 0,
           freeTorrentioStreams: STATS.freeStreamRequests || 0
         },
-        recentActivity: RECENT_ACTIVITY.slice(0, 10),
+        recentActivity: publicRecentActivity,
         topCountries,
         topMovies,
         topSeries,
@@ -8485,14 +8901,15 @@ export async function handleRequest(req, res) {
           provider: 'Cloudflare Workers Global Edge',
           colo: STATS.lastEdgeColo || req.headers['x-cf-colo'] || 'GLOBAL',
           edgeCacheHits: STATS.edgeCacheHits || 0,
-          dynamicRequests: Math.max(1, STATS.totalRequests - (STATS.edgeCacheHits || 0)),
+          dynamicRequests: dailyDynamicRequests,
+          dailyDate: todayUtc,
           dailyFreeLimit: 100000,
-          dailyQuotaUsedPct: Number(((Math.max(1, STATS.totalRequests - (STATS.edgeCacheHits || 0)) / 100000) * 100).toFixed(2)),
+          dailyQuotaUsedPct: Number(((dailyDynamicRequests / 100000) * 100).toFixed(2)),
           cacheHitRatePct: STATS.totalRequests > 0
             ? Math.round(((STATS.edgeCacheHits || 0) / STATS.totalRequests) * 100)
             : 0
         },
-        filterEngine: 'Verified Stremio Clients Only (IP normalized; bots, crawlers, and static page hits excluded)',
+        filterEngine: 'Verified Stremio Clients Only (bots, crawlers, and static page hits excluded)',
         privacy: '100% Zero-Knowledge Anonymized (No personal tokens, IPs, or user histories stored)'
       }, null, 2));
       return;
@@ -8571,8 +8988,9 @@ export async function handleRequest(req, res) {
           res.end(JSON.stringify({ success: true, item: newEntry }));
           return;
         } catch (err) {
+          console.error('Feedback error:', err?.message || err);
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: err.message || 'Failed to submit feedback' }));
+          res.end(JSON.stringify({ error: 'Invalid feedback submission.' }));
           return;
         }
       }
@@ -8603,7 +9021,9 @@ export async function handleRequest(req, res) {
       const streams = await handleStream(type, id, userConfig, rootUrl);
       const isMovieOrSeriesStream = id.startsWith('tt') || id.startsWith('tmdb:');
       const hasPlayable = Array.isArray(streams) && streams.some(st => st && (st.url || st.infoHash || (!isMovieOrSeriesStream && st.ytId)));
-      if (hasPlayable) {
+      if (userConfig && userConfig.realDebrid) {
+        res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      } else if (hasPlayable) {
         res.setHeader('Cache-Control', 'public, max-age=600, s-maxage=1200, stale-while-revalidate=3600');
       } else {
         res.setHeader('Cache-Control', 'no-store, max-age=0');
@@ -8625,7 +9045,11 @@ export async function handleRequest(req, res) {
       try { extraStr = decodeURIComponent(extraStr); } catch (_) {}
       extraStr = extraStr.replace(/\//g, '&');
       const subtitles = await handleSubtitles(type, id, extraStr, userConfig, rootUrl);
-      res.setHeader('Cache-Control', 'public, max-age=43200, s-maxage=604800, stale-while-revalidate=604800');
+      if (userConfig && userConfig.subdlApiKey) {
+        res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      } else {
+        res.setHeader('Cache-Control', 'public, max-age=43200, s-maxage=604800, stale-while-revalidate=604800');
+      }
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.end(JSON.stringify({ subtitles }));
       return;
@@ -8923,11 +9347,50 @@ export async function handleRequest(req, res) {
       return;
     }
 
+function renderPrefLangOptions(selectedCode = 'en') {
+  const featured = [
+    ['en', '🇬🇧/🇺🇸 English (Default)'],
+    ['es', '🇪🇸/🇲🇽 Spanish / Español'],
+    ['fr', '🇫🇷 French / Français'],
+    ['de', '🇩🇪 German / Deutsch'],
+    ['it', '🇮🇹 Italian / Italiano'],
+    ['pt', '🇵🇹/🇧🇷 Portuguese / Português'],
+    ['hi', '🇮🇳 Hindi / हिन्दी'],
+    ['ta', '🇮🇳 Tamil / தமிழ்'],
+    ['ja', '🇯🇵 Japanese / 日本語'],
+    ['ko', '🇰🇷 Korean / 한국어'],
+    ['ru', '🇷🇺 Russian / Русский'],
+    ['nl', '🇳🇱 Dutch / Nederlands'],
+    ['pl', '🇵🇱 Polish / Polski'],
+    ['tr', '🇹🇷 Turkish / Türkçe'],
+    ['ar', '🇸🇦 Arabic / العربية']
+  ];
+  const featuredSet = new Set(featured.map(([c]) => c));
+  const allOther = Object.keys(ISO_639_1_TO_2)
+    .filter(c => !featuredSet.has(c))
+    .map(c => ({ code: c, label: getIsoLangLabel(c) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+
+  const featHtml = featured
+    .map(([code, text]) => `<option value="${code}" ${selectedCode === code ? 'selected' : ''}>${text}</option>`)
+    .join('\n          ');
+  const otherHtml = allOther
+    .map(({ code, label }) => {
+      const native = ISO_639_1_NATIVE_HINTS[code];
+      const text = native ? `${escapeHtml(label)} / ${escapeHtml(native)} (${code.toUpperCase()})` : `${escapeHtml(label)} (${code.toUpperCase()})`;
+      return `<option value="${code}" ${selectedCode === code ? 'selected' : ''}>${text}</option>`;
+    })
+    .join('\n          ');
+
+  return `<optgroup label="⭐ Featured Languages (15)">\n          ${featHtml}\n          </optgroup>\n          <option value="any" ${selectedCode === 'any' ? 'selected' : ''}>🌐 Any Language (Pure Speed &amp; Seeders Only)</option>\n          <optgroup label="🌐 All Languages (ISO 639-1)">\n          ${otherHtml}\n          </optgroup>`;
+}
+
     // 5. Landing / Configuration Web Page (Generates user-specific URL; no server-side mutation)
     if (pathname === '/' || pathname === '/configure') {
       const initialUpstream = escapeHtml(userConfig.upstream || 'https://torrentio.strem.fun');
       const initialRegion = userConfig.region || 'GB';
       const initialPrefLang = userConfig.prefLang || 'en';
+      const initialInvalidPrefLang = escapeHtml(userConfig.invalidPrefLang || '');
       const initialDubPref = userConfig.dubPref || 'dub_or_orig';
       const initialMaxQuality = userConfig.maxQuality || 'any';
       const initialSubMode = userConfig.subMode || 'all';
@@ -8937,8 +9400,13 @@ export async function handleRequest(req, res) {
       const initialYoutubeApiKey = escapeHtml(userConfig.youtubeApiKey || '');
       const initialTwitchFollows = escapeHtml(userConfig.twitchFollows || '');
       const initialTwitchClientId = escapeHtml(userConfig.twitchClientId || '');
+      const initialSubdlApiKey = escapeHtml(userConfig.subdlApiKey || '');
+      const initialTmdbApiKey = escapeHtml(userConfig.tmdbApiKey || '');
+      const hasUrlConfigSegment = Boolean(configSegment);
 
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(`
 <!DOCTYPE html>
@@ -9570,25 +10038,13 @@ export async function handleRequest(req, res) {
       <div class="input-group" style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.28); border-radius: 8px; padding: 14px; margin-top: 14px; margin-bottom: 14px;">
         <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
           <label style="font-size: 13px; font-weight: 700; color: #6ee7b7; margin-bottom: 0;">🌍 Priority Language, Dubbing &amp; Best Stream Sorter</label>
-          <span style="font-size: 11px; color: #94a3b8; background: rgba(255,255,255,0.06); padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.1);">Streams + Subtitles</span>
+          <span style="font-size: 11px; color: #94a3b8; background: rgba(255,255,255,0.06); padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.1);">180+ Languages</span>
         </div>
+        ${initialInvalidPrefLang ? `<div style="background: rgba(234, 179, 8, 0.14); border: 1px solid rgba(234, 179, 8, 0.45); color: #fde68a; border-radius: 6px; padding: 8px 10px; font-size: 12px; margin-bottom: 10px;">⚠️ Unrecognized language code <code>${initialInvalidPrefLang}</code> in your link — please pick a valid language below and click <strong>Install on Stremio</strong>.</div>` : ''}
         <label style="font-size: 12px; color: #cbd5e1; margin-top: 4px;">Preferred Audio &amp; Subtitle Language:</label>
+        <input type="text" id="pref-lang-filter" placeholder="Filter 180+ languages (e.g. Tamil, Malayalam, Telugu, Spanish)..." autocomplete="off" style="margin-bottom: 6px; font-size: 12px; padding: 7px 10px;">
         <select id="pref-lang-select" style="margin-bottom: 10px;">
-          <option value="en" ${initialPrefLang === 'en' ? 'selected' : ''}>🇬🇧/🇺🇸 English (Default)</option>
-          <option value="es" ${initialPrefLang === 'es' ? 'selected' : ''}>🇪🇸/🇲🇽 Spanish / Español</option>
-          <option value="fr" ${initialPrefLang === 'fr' ? 'selected' : ''}>🇫🇷 French / Français</option>
-          <option value="de" ${initialPrefLang === 'de' ? 'selected' : ''}>🇩🇪 German / Deutsch</option>
-          <option value="it" ${initialPrefLang === 'it' ? 'selected' : ''}>🇮🇹 Italian / Italiano</option>
-          <option value="pt" ${initialPrefLang === 'pt' ? 'selected' : ''}>🇵🇹/🇧🇷 Portuguese / Português</option>
-          <option value="hi" ${initialPrefLang === 'hi' ? 'selected' : ''}>🇮🇳 Hindi / हिन्दी</option>
-          <option value="ja" ${initialPrefLang === 'ja' ? 'selected' : ''}>🇯🇵 Japanese / 日本語</option>
-          <option value="ko" ${initialPrefLang === 'ko' ? 'selected' : ''}>🇰🇷 Korean / 한국어</option>
-          <option value="ru" ${initialPrefLang === 'ru' ? 'selected' : ''}>🇷🇺 Russian / Русский</option>
-          <option value="nl" ${initialPrefLang === 'nl' ? 'selected' : ''}>🇳🇱 Dutch / Nederlands</option>
-          <option value="pl" ${initialPrefLang === 'pl' ? 'selected' : ''}>🇵🇱 Polish / Polski</option>
-          <option value="tr" ${initialPrefLang === 'tr' ? 'selected' : ''}>🇹🇷 Turkish / Türkçe</option>
-          <option value="ar" ${initialPrefLang === 'ar' ? 'selected' : ''}>🇸🇦 Arabic / العربية</option>
-          <option value="any" ${initialPrefLang === 'any' ? 'selected' : ''}>🌐 Any Language (Pure Speed &amp; Seeders Only)</option>
+          ${renderPrefLangOptions(initialPrefLang)}
         </select>
         <label style="font-size: 12px; color: #cbd5e1;">Dubbing &amp; Audio Priority Mode:</label>
         <select id="dub-pref-select" style="margin-bottom: 10px;">
@@ -9603,10 +10059,12 @@ export async function handleRequest(req, res) {
           <option value="4k_only" ${initialMaxQuality === '4k_only' ? 'selected' : ''}>💎 4K Ultra HD / Dolby Vision / HDR Priority (Home Theater)</option>
         </select>
         <label style="font-size: 12px; color: #cbd5e1;">Subtitle Track Mode (Full Dialogue vs. Signs &amp; Forced):</label>
-        <select id="sub-mode-select">
+        <select id="sub-mode-select" style="margin-bottom: 10px;">
           <option value="all" ${initialSubMode === 'all' ? 'selected' : ''}>💬 All Subtitles + Signs &amp; Forced Tracks (Default)</option>
           <option value="signs_only" ${initialSubMode === 'signs_only' ? 'selected' : ''}>🪧 Signs &amp; Forced Subtitles Only (Best for Dubs &amp; On-Screen Text)</option>
         </select>
+        <label style="font-size: 12px; color: #cbd5e1;">Optional SubDL API Key (Adds 90+ language SubDL catalog alongside OpenSubtitles):</label>
+        <input type="password" id="subdl-apikey-input" value="${initialSubdlApiKey}" placeholder="Optional SubDL API Key (from subdl.com account)" autocomplete="off">
         <div style="font-size: 11px; color: #94a3b8; margin-top: 8px; line-height: 1.4;">
           💬 Automatically ranks streams by your language, dubbing, resolution priority &amp; multi-indexer failover, demotes CAM/Screener rips, and puts matching UTF-8 subtitles (plus clean 🪧 Signs &amp; Forced tracks) at the top for every movie, series, anime, DRM-Free classic &amp; YouTube video.
         </div>
@@ -9651,7 +10109,9 @@ export async function handleRequest(req, res) {
 
       <div class="input-group">
         <label>Upstream Scraper (Default: Torrentio, or paste custom Scraper URL):</label>
-        <input type="text" id="upstream-input" value="${initialUpstream}" placeholder="https://torrentio.strem.fun">
+        <input type="text" id="upstream-input" value="${initialUpstream}" placeholder="https://torrentio.strem.fun" style="margin-bottom: 10px;">
+        <label style="font-size: 12px; color: #cbd5e1;">Optional Personal TMDb API Key (Leave blank to use the rate-limit-shared fallback key):</label>
+        <input type="password" id="tmdb-apikey-input" value="${initialTmdbApiKey}" placeholder="Optional TMDb API v3 key or v4 Read Access Token..." autocomplete="off">
       </div>
       <div class="checkbox-group">
         <input type="checkbox" id="filter-buffer-risk" ${initialHideRisk ? 'checked' : ''}>
@@ -9659,9 +10119,16 @@ export async function handleRequest(req, res) {
       </div>
     </div>
 
-    <div style="display: flex; gap: 12px; margin-top: 18px; margin-bottom: 20px; flex-wrap: wrap;">
-      <a id="install-btn" href="stremio://${host}/manifest.json" class="btn" style="flex: 1.3; min-width: 200px; margin-bottom: 0;">🚀 Install on Stremio</a>
+    <div id="reinstall-notice" style="display: none; background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.45); color: #bfdbfe; border-radius: 8px; padding: 9px 12px; font-size: 12px; margin-top: 12px;">
+      ℹ️ Settings changed — click <strong>🚀 Install on Stremio</strong> (or copy the updated Manifest Link) to apply them in Stremio.
+    </div>
+
+    <div style="display: flex; gap: 12px; margin-top: 14px; margin-bottom: 8px; flex-wrap: wrap;">
+      <a id="install-btn" href="stremio://${rootUrl.replace(/^https?:\/\//, '')}/manifest.json" class="btn" style="flex: 1.3; min-width: 200px; margin-bottom: 0;">🚀 Install on Stremio</a>
       <button id="copy-manifest-btn" type="button" class="btn" style="flex: 1; min-width: 180px; margin-bottom: 0; background: linear-gradient(135deg, #334155, #1e293b); border: 1px solid rgba(255,255,255,0.15); box-shadow: none;">📋 Copy Manifest Link</button>
+    </div>
+    <div style="font-size: 11px; color: #94a3b8; margin-bottom: 18px; text-align: center;">
+      🔒 Stremio stores your config inside the generated manifest URL itself — keep that link private if you entered any API keys or tokens.
     </div>
 
     <!-- Stremio Addons Star Callout -->
@@ -9880,7 +10347,29 @@ export async function handleRequest(req, res) {
   </div>
 
   <script>
-    function updateInstallLink() {
+    const HAS_URL_CONFIG = ${hasUrlConfigSegment};
+    const PREFS_STORAGE_KEY = 'nk_cinema_prefs_v1';
+
+    function loadSavedNonSecretPrefs() {
+      if (HAS_URL_CONFIG) return;
+      try {
+        const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+        if (!raw) return;
+        const p = JSON.parse(raw);
+        if (!p || typeof p !== 'object') return;
+        if (p.region && document.getElementById('region-select')) document.getElementById('region-select').value = p.region;
+        if (p.prefLang && document.getElementById('pref-lang-select')) document.getElementById('pref-lang-select').value = p.prefLang;
+        if (p.dubPref && document.getElementById('dub-pref-select')) document.getElementById('dub-pref-select').value = p.dubPref;
+        if (p.maxQuality && document.getElementById('max-quality-select')) document.getElementById('max-quality-select').value = p.maxQuality;
+        if (p.subMode && document.getElementById('sub-mode-select')) document.getElementById('sub-mode-select').value = p.subMode;
+        if (typeof p.hideRisk === 'boolean' && document.getElementById('filter-buffer-risk')) document.getElementById('filter-buffer-risk').checked = p.hideRisk;
+        if (p.upstream && document.getElementById('upstream-input')) document.getElementById('upstream-input').value = p.upstream;
+        if (p.youtubeSubs && document.getElementById('yt-subs-input')) document.getElementById('yt-subs-input').value = p.youtubeSubs;
+        if (p.twitchFollows && document.getElementById('twitch-follows-input')) document.getElementById('twitch-follows-input').value = p.twitchFollows;
+      } catch (_) {}
+    }
+
+    function updateInstallLink(userChanged = false) {
       const upstream = document.getElementById('upstream-input').value.trim() || 'https://torrentio.strem.fun';
       const region = document.getElementById('region-select').value;
       const prefLang = document.getElementById('pref-lang-select') ? document.getElementById('pref-lang-select').value : 'en';
@@ -9893,8 +10382,16 @@ export async function handleRequest(req, res) {
       const youtubeApiKey = document.getElementById('yt-apikey-input') ? document.getElementById('yt-apikey-input').value.trim() : '';
       const twitchFollows = document.getElementById('twitch-follows-input') ? document.getElementById('twitch-follows-input').value.trim() : '';
       const twitchClientId = document.getElementById('twitch-clientid-input') ? document.getElementById('twitch-clientid-input').value.trim() : '';
+      const subdlApiKey = document.getElementById('subdl-apikey-input') ? document.getElementById('subdl-apikey-input').value.trim() : '';
+      const tmdbApiKey = document.getElementById('tmdb-apikey-input') ? document.getElementById('tmdb-apikey-input').value.trim() : '';
 
-      const isDefault = upstream === 'https://torrentio.strem.fun' && region === 'GB' && prefLang === 'en' && dubPref === 'dub_or_orig' && maxQuality === 'any' && subMode === 'all' && !hideRisk && !realDebrid && !youtubeSubs && !youtubeApiKey && !twitchFollows && !twitchClientId;
+      try {
+        localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+          region, prefLang, dubPref, maxQuality, subMode, hideRisk, upstream, youtubeSubs, twitchFollows
+        }));
+      } catch (_) {}
+
+      const isDefault = upstream === 'https://torrentio.strem.fun' && region === 'GB' && prefLang === 'en' && dubPref === 'dub_or_orig' && maxQuality === 'any' && subMode === 'all' && !hideRisk && !realDebrid && !youtubeSubs && !youtubeApiKey && !twitchFollows && !twitchClientId && !subdlApiKey && !tmdbApiKey;
       const host = window.location.host;
 
       let href = 'stremio://' + host + '/manifest.json';
@@ -9908,6 +10405,8 @@ export async function handleRequest(req, res) {
         if (youtubeApiKey) configObj.youtubeApiKey = youtubeApiKey;
         if (twitchFollows) configObj.twitchFollows = twitchFollows;
         if (twitchClientId) configObj.twitchClientId = twitchClientId;
+        if (subdlApiKey) configObj.subdlApiKey = subdlApiKey;
+        if (tmdbApiKey) configObj.tmdbApiKey = tmdbApiKey;
 
         const configJson = JSON.stringify(configObj);
         // UTF-8 safe Base64URL encode
@@ -9919,25 +10418,41 @@ export async function handleRequest(req, res) {
       document.getElementById('install-btn').href = href;
       const copyBtn = document.getElementById('copy-manifest-btn');
       if (copyBtn) copyBtn.setAttribute('data-url', webHref);
+      if (userChanged) {
+        const notice = document.getElementById('reinstall-notice');
+        if (notice) notice.style.display = 'block';
+      }
     }
 
-    document.getElementById('upstream-input').addEventListener('input', updateInstallLink);
-    document.getElementById('region-select').addEventListener('change', updateInstallLink);
-    if (document.getElementById('pref-lang-select')) document.getElementById('pref-lang-select').addEventListener('change', updateInstallLink);
-    if (document.getElementById('dub-pref-select')) document.getElementById('dub-pref-select').addEventListener('change', updateInstallLink);
-    if (document.getElementById('max-quality-select')) document.getElementById('max-quality-select').addEventListener('change', updateInstallLink);
-    if (document.getElementById('sub-mode-select')) document.getElementById('sub-mode-select').addEventListener('change', updateInstallLink);
-    document.getElementById('filter-buffer-risk').addEventListener('change', updateInstallLink);
-    ['yt-subs-input', 'yt-apikey-input', 'twitch-follows-input', 'twitch-clientid-input'].forEach(function(id) {
+    const onSettingChange = () => updateInstallLink(true);
+    document.getElementById('upstream-input').addEventListener('input', onSettingChange);
+    document.getElementById('region-select').addEventListener('change', onSettingChange);
+    if (document.getElementById('pref-lang-select')) document.getElementById('pref-lang-select').addEventListener('change', onSettingChange);
+    if (document.getElementById('pref-lang-filter')) {
+      document.getElementById('pref-lang-filter').addEventListener('input', function() {
+        const q = this.value.trim().toLowerCase();
+        const sel = document.getElementById('pref-lang-select');
+        if (!sel) return;
+        Array.from(sel.options).forEach(opt => {
+          const match = !q || opt.textContent.toLowerCase().includes(q) || opt.value.toLowerCase().includes(q);
+          opt.hidden = !match && !opt.selected;
+        });
+      });
+    }
+    if (document.getElementById('dub-pref-select')) document.getElementById('dub-pref-select').addEventListener('change', onSettingChange);
+    if (document.getElementById('max-quality-select')) document.getElementById('max-quality-select').addEventListener('change', onSettingChange);
+    if (document.getElementById('sub-mode-select')) document.getElementById('sub-mode-select').addEventListener('change', onSettingChange);
+    document.getElementById('filter-buffer-risk').addEventListener('change', onSettingChange);
+    ['yt-subs-input', 'yt-apikey-input', 'twitch-follows-input', 'twitch-clientid-input', 'subdl-apikey-input', 'tmdb-apikey-input'].forEach(function(id) {
       var el = document.getElementById(id);
-      if (el) el.addEventListener('input', updateInstallLink);
+      if (el) el.addEventListener('input', onSettingChange);
     });
 
     const rdInput = document.getElementById('rd-input');
     const toggleRd = document.getElementById('toggle-rd-vis');
 
     if (rdInput) {
-      rdInput.addEventListener('input', updateInstallLink);
+      rdInput.addEventListener('input', onSettingChange);
       if (toggleRd) {
         toggleRd.addEventListener('click', () => {
           if (rdInput.type === 'password') {
@@ -9962,7 +10477,8 @@ export async function handleRequest(req, res) {
       });
     }
 
-    updateInstallLink();
+    loadSavedNonSecretPrefs();
+    updateInstallLink(false);
 
     function escHtml(s) {
       return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -9985,7 +10501,10 @@ export async function handleRequest(req, res) {
 
     function updateStats() {
       fetch('/api/stats')
-        .then(r => r.json())
+        .then(r => {
+          if (!r.ok) throw new Error('stats');
+          return r.json();
+        })
         .then(d => {
           if (d.estimatedInstalls !== undefined) document.getElementById('stat-installs').textContent = d.estimatedInstalls;
           if (d.manifestRequests !== undefined) document.getElementById('stat-manifests').textContent = d.manifestRequests.toLocaleString();
@@ -10037,10 +10556,21 @@ export async function handleRequest(req, res) {
             }
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          var quotaEl = document.getElementById('cf-quota-text');
+          if (quotaEl) quotaEl.textContent = 'Stats temporarily unavailable';
+          var actEl = document.getElementById('recent-activity-list');
+          if (actEl) actEl.innerHTML = '<div style="color: #64748b; font-size: 11px;">Stats temporarily unavailable</div>';
+        });
     }
     updateStats();
-    setInterval(updateStats, 8000);
+    let idlePolls = 0;
+    setInterval(() => {
+      if (document.visibilityState === 'visible' && idlePolls < 5) {
+        idlePolls++;
+        updateStats();
+      }
+    }, 60000);
 
     function timeAgo(dateString) {
       const sec = Math.floor((Date.now() - new Date(dateString).getTime()) / 1000);
@@ -10064,18 +10594,18 @@ export async function handleRequest(req, res) {
         return '<div class="fb-item">' +
           '<div class="fb-item-header">' +
             '<div class="fb-author">' +
-              '<span>' + fb.name + '</span>' +
-              '<span class="fb-badge ' + (isCreator ? 'creator' : '') + '">' + (fb.badge || 'Community') + '</span>' +
+              '<span>' + escHtml(fb.name) + '</span>' +
+              '<span class="fb-badge ' + (isCreator ? 'creator' : '') + '">' + escHtml(fb.badge || 'Community') + '</span>' +
             '</div>' +
-            '<span class="fb-category-tag">' + fb.category + '</span>' +
+            '<span class="fb-category-tag">' + escHtml(fb.category) + '</span>' +
           '</div>' +
-          '<div class="fb-item-msg">' + fb.message + '</div>' +
+          '<div class="fb-item-msg">' + escHtml(fb.message) + '</div>' +
           '<div class="fb-time">' + timeAgo(fb.createdAt) + '</div>' +
         '</div>';
       }).join('');
     }
 
-    function loadFeedback() {
+    function loadFeedbackFromApi() {
       fetch('/api/feedback')
         .then(r => r.json())
         .then(d => {
@@ -10083,7 +10613,7 @@ export async function handleRequest(req, res) {
         })
         .catch(() => {});
     }
-    loadFeedback();
+    loadFeedbackFromApi();
 
     async function submitFeedback() {
       const name = document.getElementById('fb-name').value.trim();
@@ -10114,7 +10644,7 @@ export async function handleRequest(req, res) {
           statusEl.className = 'fb-status success';
           statusEl.textContent = '✓ Thank you! Your comment has been posted.';
           document.getElementById('fb-msg').value = '';
-          loadFeedback();
+          loadFeedbackFromApi();
         } else {
           statusEl.className = 'fb-status error';
           statusEl.textContent = data.error || 'Failed to submit feedback.';
@@ -10139,8 +10669,9 @@ export async function handleRequest(req, res) {
   } catch (err) {
     console.error('Server error:', err);
     res.writeHead(500, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: err.message }));
+    res.end(JSON.stringify({ error: 'Internal server error' }));
   }
+  });
 }
 
 // Universal Web Fetch adapter for Cloudflare Workers, Netlify Functions v2, etc.
@@ -10235,10 +10766,15 @@ async function handleFetch(webRequest) {
     };
 
     Promise.resolve(handleRequest(req, res)).catch((err) => {
+      console.error('handleFetch error:', err);
       if (!finished) {
-        resolve(new Response(JSON.stringify({ error: err?.message || 'Internal Error' }), {
+        resolve(new Response(JSON.stringify({ error: 'Internal server error' }), {
           status: 500,
-          headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
+          headers: {
+            'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': '*',
+            'X-Content-Type-Options': 'nosniff'
+          }
         }));
       }
     });
@@ -10256,5 +10792,20 @@ if (!IS_SERVERLESS && isMainModule) {
   });
 }
 
-export { REGIONAL_CHANNELS, DRM_FREE_MOVIES, optimizeAndRankStreams, getManifest, ADDON_VERSION, server, handleFetch, exportStatsSnapshot, importStatsSnapshot };
+export {
+  REGIONAL_CHANNELS,
+  DRM_FREE_MOVIES,
+  optimizeAndRankStreams,
+  getManifest,
+  ADDON_VERSION,
+  server,
+  handleFetch,
+  exportStatsSnapshot,
+  importStatsSnapshot,
+  decodeUserConfig,
+  isSafeUpstream,
+  doesStreamMatchSeriesEpisode,
+  doesStreamMatchMovieYear,
+  sortSubtitlesByPrefLang
+};
 export default handleRequest;

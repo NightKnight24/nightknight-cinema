@@ -60,7 +60,8 @@ function getCanonicalCacheUrl(requestUrl) {
   // 2. Catalogs: Shared global catalog cache (bypass personalized/dynamic catalogs; partition region-specific ones)
   if (endpoint === 'catalog' && pathSegments.length >= 3) {
     const type = pathSegments[1];
-    const catId = pathSegments[2];
+    const rawCatId = pathSegments[2];
+    const catId = rawCatId.replace(/\.json$/i, '');
     const extra = pathSegments.slice(3).join('/');
     let decodedExtra = extra;
     try { decodedExtra = decodeURIComponent(extra); } catch (_) {}
@@ -85,13 +86,14 @@ function getCanonicalCacheUrl(requestUrl) {
 
     if (isRegionPartitioned) {
       const region = cfg.region ? String(cfg.region).toUpperCase() : 'GB';
-      return `https://nightknight-cache.internal/v3/catalog/${type}/${catId}/${region}/${extra}`;
+      return `https://nightknight-cache.internal/v3/catalog/${type}/${rawCatId}/${region}/${extra}`;
     }
-    return `https://nightknight-cache.internal/v3/catalog/${type}/${catId}/${extra}`;
+    return `https://nightknight-cache.internal/v3/catalog/${type}/${rawCatId}/${extra}`;
   }
 
-  // 3. Subtitles: Partitioned by language preference and subtitle track mode
+  // 3. Subtitles: Partitioned by language preference and subtitle track mode (bypass shared cache when user supplies private subtitle keys)
   if (endpoint === 'subtitles' && pathSegments.length >= 3) {
+    if (cfg.subdlApiKey) return null;
     const type = pathSegments[1];
     const id = pathSegments.slice(2).join('/');
     const prefLang = cfg.prefLang ? String(cfg.prefLang).toLowerCase() : 'en';
@@ -99,22 +101,21 @@ function getCanonicalCacheUrl(requestUrl) {
     return `https://nightknight-cache.internal/v4/subtitles/${type}/${id}/${prefLang}/${subMode}`;
   }
 
-  // 4. Manifest: Partitioned by Real-Debrid flag and region
+  // 4. Manifest: Partitioned by host, Real-Debrid flag, and region
   if (endpoint === 'manifest.json') {
     const hasRd = cfg.realDebrid ? 'rd' : 'free';
     const region = cfg.region ? String(cfg.region).toUpperCase() : 'GB';
-    return `https://nightknight-cache.internal/manifest/${hasRd}/${region}.json`;
+    const safeHost = String(url.host || 'default').toLowerCase().replace(/[^a-z0-9.:-]/g, '_');
+    return `https://nightknight-cache.internal/manifest/${safeHost}/${hasRd}/${region}.json`;
   }
 
-  // 5. Streams: Free P2P streams shared by preference profile; Real-Debrid streams token-isolated
+  // 5. Streams: Free P2P streams shared by preference profile; Real-Debrid streams bypass shared edge cache completely
   if (endpoint === 'stream' && pathSegments.length >= 3) {
+    const rawTok = String(cfg.realDebrid || cfg.rdToken || cfg.debridToken || '').trim();
+    if (rawTok) return null;
+
     const type = pathSegments[1];
     const id = pathSegments.slice(2).join('/');
-    let rdKey = 'free';
-    const rawTok = String(cfg.realDebrid || cfg.rdToken || cfg.debridToken || '').trim();
-    if (rawTok) {
-      rdKey = `rd_${rawTok.slice(0, 8)}_${rawTok.slice(-8)}`;
-    }
     const region = cfg.region ? String(cfg.region).toUpperCase() : 'GB';
     const prefLang = cfg.prefLang ? String(cfg.prefLang).toLowerCase() : 'en';
     const dubPref = cfg.dubPref ? String(cfg.dubPref).toLowerCase() : 'dub_or_orig';
@@ -122,7 +123,7 @@ function getCanonicalCacheUrl(requestUrl) {
     const hideRisk = cfg.hideRisk ? '1' : '0';
     const subMode = cfg.subMode ? String(cfg.subMode).toLowerCase() : 'all';
     const upTag = cfg.upstream ? encodeURIComponent(String(cfg.upstream).slice(0, 48)) : 'def';
-    return `https://nightknight-cache.internal/v10/stream/${type}/${id}/${rdKey}/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}/${upTag}`;
+    return `https://nightknight-cache.internal/v10/stream/${type}/${id}/free/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}/${upTag}`;
   }
 
   return url.toString();
@@ -249,3 +250,5 @@ export default {
     return response;
   }
 };
+
+export { getCanonicalCacheUrl };

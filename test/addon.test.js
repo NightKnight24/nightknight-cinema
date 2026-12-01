@@ -1,0 +1,271 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  decodeUserConfig,
+  optimizeAndRankStreams,
+  isSafeUpstream,
+  doesStreamMatchSeriesEpisode,
+  doesStreamMatchMovieYear,
+  sortSubtitlesByPrefLang,
+  handleFetch
+} from '../server.js';
+import { getCanonicalCacheUrl } from '../worker.js';
+
+function encodeCfg(obj) {
+  return Buffer.from(JSON.stringify(obj), 'utf-8').toString('base64url');
+}
+
+describe('decodeUserConfig & Open ISO 639-1 Languages', () => {
+  it('accepts Tamil, Malayalam, Telugu, Hindi, English, and any', () => {
+    for (const lang of ['ta', 'ml', 'te', 'hi', 'en', 'fr', 'ja', 'ko', 'any']) {
+      const cfg = decodeUserConfig(encodeCfg({ prefLang: lang }));
+      assert.equal(cfg.prefLang, lang);
+      assert.equal(cfg.invalidPrefLang, '');
+    }
+  });
+
+  it('rejects invalid prefLang codes and records invalidPrefLang', () => {
+    const cfg = decodeUserConfig(encodeCfg({ prefLang: 'zzz' }));
+    assert.equal(cfg.prefLang, 'en');
+    assert.equal(cfg.invalidPrefLang, 'zzz');
+  });
+
+  it('decodes subdlApiKey and tmdbApiKey cleanly', () => {
+    const cfg = decodeUserConfig(encodeCfg({
+      prefLang: 'ta',
+      subdlApiKey: 'subdl_test_key_123456',
+      tmdbApiKey: 'tmdb_test_key_123456'
+    }));
+    assert.equal(cfg.prefLang, 'ta');
+    assert.equal(cfg.subdlApiKey, 'subdl_test_key_123456');
+    assert.equal(cfg.tmdbApiKey, 'tmdb_test_key_123456');
+  });
+});
+
+describe('Issue #3 Stream Ranking, Language Disambiguation & HONEST Fallbacks', () => {
+  it('ranks a Tamil P2P stream above an English-only cached RD 4K stream when prefLang=ta', () => {
+    const rawStreams = [
+      {
+        name: 'Torrentio [RD+]\n4K UHD',
+        title: 'Movie.2024.2160p.WEB-DL.DDP5.1.English.H265\n👤 320 💾 18.4 GB',
+        url: 'https://rd.example.com/en-4k.mp4',
+        behaviorHints: { bingeGroup: 'rd-en-4k' }
+      },
+      {
+        name: 'Torrentio P2P\n1080p',
+        title: 'Movie.2024.1080p.WEB-DL.Tamil.தமிழ்.H264\n👤 24 💾 2.1 GB',
+        infoHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        fileIdx: 0
+      }
+    ];
+
+    const ranked = optimizeAndRankStreams(rawStreams, { prefLang: 'ta', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt1234567');
+    assert.ok(ranked.length >= 2);
+    assert.match(ranked[0].title, /Tamil|தமிழ்/i, 'Tamil P2P stream should outrank English cached RD stream');
+  });
+
+  it('prefers cached RD over P2P when both streams match preferred language', () => {
+    const rawStreams = [
+      {
+        name: 'Torrentio P2P\n1080p',
+        title: 'Movie.2024.1080p.WEB-DL.Tamil.H264\n👤 40 💾 2.1 GB',
+        infoHash: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        fileIdx: 0
+      },
+      {
+        name: 'Torrentio [RD+]\n1080p',
+        title: 'Movie.2024.1080p.BluRay.Tamil.H265\n👤 18 💾 3.4 GB',
+        url: 'https://rd.example.com/ta-rd.mp4'
+      }
+    ];
+
+    const ranked = optimizeAndRankStreams(rawStreams, { prefLang: 'ta', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt1234567');
+    assert.equal(ranked[0].url, 'https://rd.example.com/ta-rd.mp4');
+  });
+
+  it('heavily demotes CAM/HDCAM releases below clean WEB-DL/BluRay in same language', () => {
+    const rawStreams = [
+      {
+        name: 'Scraper [RD+]\n1080p',
+        title: 'Movie.2024.1080p.HDCAM.CAMRip.Tamil.H264\n👤 500 💾 1.5 GB',
+        url: 'https://rd.example.com/cam.mp4'
+      },
+      {
+        name: 'Scraper P2P\n1080p',
+        title: 'Movie.2024.1080p.WEB-DL.Tamil.H264\n👤 15 💾 2.2 GB',
+        infoHash: 'cccccccccccccccccccccccccccccccccccccccc',
+        fileIdx: 0
+      }
+    ];
+
+    const ranked = optimizeAndRankStreams(rawStreams, { prefLang: 'ta', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt1234567');
+    assert.match(ranked[0].title, /WEB-DL/i);
+    assert.match(ranked[1].title, /HDCAM|CAMRip/i);
+  });
+
+  it('prevents Indian flag (🇮🇳) collision between Hindi and Tamil', () => {
+    const hindiOnlyFlag = [
+      {
+        name: 'Comet\n1080p',
+        title: 'Movie.2024.1080p.WEB-DL 🇮🇳 Hindi\n👤 50 💾 2.0 GB',
+        infoHash: 'dddddddddddddddddddddddddddddddddddddddd',
+        fileIdx: 0
+      }
+    ];
+    const forTamil = optimizeAndRankStreams(hindiOnlyFlag, { prefLang: 'ta', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt1234567');
+    assert.match(forTamil[0].title + forTamil[0].name, /No Tamil/i, 'Hindi stream with Indian flag must not satisfy Tamil preference');
+
+    const tamilOnlyFlag = [
+      {
+        name: 'Comet\n1080p',
+        title: 'Movie.2024.1080p.WEB-DL 🇮🇳 தமிழ்\n👤 50 💾 2.0 GB',
+        infoHash: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        fileIdx: 0
+      }
+    ];
+    const forHindi = optimizeAndRankStreams(tamilOnlyFlag, { prefLang: 'hi', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt1234567');
+    assert.match(forHindi[0].title + forHindi[0].name, /No Hindi/i, 'Tamil stream with Indian flag must not satisfy Hindi preference');
+  });
+
+  it('detects Malayalam script cleanly and surfaces honest fallback notice when no Tamil streams exist', () => {
+    const malayalamStream = [
+      {
+        name: 'MediaFusion\n1080p',
+        title: 'Premalu.2024.1080p.WEB-DL.മലയാളം\n👤 30 💾 2.3 GB',
+        infoHash: 'ffffffffffffffffffffffffffffffffffffffff',
+        fileIdx: 0
+      }
+    ];
+
+    const mlRanked = optimizeAndRankStreams(malayalamStream, { prefLang: 'ml', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt1234567');
+    assert.doesNotMatch(mlRanked[0].name, /No Malayalam/i);
+
+    const taFallback = optimizeAndRankStreams(malayalamStream, { prefLang: 'ta', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt1234567');
+    assert.match(taFallback[0].name + taFallback[0].title, /No Tamil/i);
+  });
+});
+
+describe('Episode & Movie Year Filters', () => {
+  it('matches exact SxxExx episodes and drops mismatched episodes', () => {
+    assert.equal(doesStreamMatchSeriesEpisode({ title: 'Show.S01E02.1080p.mkv' }, 1, 2), true);
+    assert.equal(doesStreamMatchSeriesEpisode({ title: 'Show.S01E03.1080p.mkv' }, 1, 2), false);
+    assert.equal(doesStreamMatchSeriesEpisode({ title: 'Show [7x23] 720p.mkv' }, 1, 1), false);
+    assert.equal(doesStreamMatchSeriesEpisode({ title: 'Show.S01E01-E04.1080p.mkv' }, 1, 3), true);
+  });
+
+  it('filters mismatched movie release years while keeping matching and year-less titles', () => {
+    assert.equal(doesStreamMatchMovieYear({ title: 'Dune.2024.1080p.WEB-DL.mkv' }, 2024), true);
+    assert.equal(doesStreamMatchMovieYear({ title: 'Dune.1998.1080p.BluRay.mkv' }, 2024), false);
+    assert.equal(doesStreamMatchMovieYear({ title: 'Dune.1080p.WEB-DL.mkv' }, 2024), true);
+  });
+});
+
+describe('SSRF Protection (isSafeUpstream)', () => {
+  it('allows public HTTPS upstream URLs and blocks private/loopback/non-HTTPS/credentialed URLs', () => {
+    assert.equal(isSafeUpstream('https://torrentio.strem.fun/manifest.json'), true);
+    assert.equal(isSafeUpstream('http://torrentio.strem.fun/manifest.json'), false);
+    assert.equal(isSafeUpstream('https://localhost/manifest.json'), false);
+    assert.equal(isSafeUpstream('https://127.0.0.1/manifest.json'), false);
+    assert.equal(isSafeUpstream('https://169.254.169.254/latest/meta-data/'), false);
+    assert.equal(isSafeUpstream('https://10.0.0.1/manifest.json'), false);
+    assert.equal(isSafeUpstream('https://192.168.1.1/manifest.json'), false);
+    assert.equal(isSafeUpstream('https://service.internal/manifest.json'), false);
+    assert.equal(isSafeUpstream('https://user:pass@example.com/manifest.json'), false);
+  });
+});
+
+describe('Subtitle Sorting (sortSubtitlesByPrefLang)', () => {
+  it('prioritizes Tamil, Malayalam, or English subtitles matching prefLang', () => {
+    const subs = [
+      { id: '1', url: 'https://subs.example/en.vtt', lang: 'eng', _downloads: 500 },
+      { id: '2', url: 'https://subs.example/ta.vtt', lang: 'tam', _downloads: 10 },
+      { id: '3', url: 'https://subs.example/ml.vtt', lang: 'mal', _downloads: 5 }
+    ];
+
+    assert.equal(sortSubtitlesByPrefLang(subs, 'ta')[0].lang, 'tam');
+    assert.equal(sortSubtitlesByPrefLang(subs, 'ml')[0].lang, 'mal');
+    assert.equal(sortSubtitlesByPrefLang(subs, 'en')[0].lang, 'eng');
+  });
+});
+
+describe('Cloudflare Worker Edge Cache Privacy & Partitioning', () => {
+  it('bypasses edge cache for any RD stream request and partitions free streams by prefLang', () => {
+    const rdB64 = encodeCfg({ realDebrid: 'FAKE_RD_TOKEN_123456', prefLang: 'ta' });
+    assert.equal(getCanonicalCacheUrl(`https://nk.example.com/${rdB64}/stream/movie/tt0816692.json`), null);
+    assert.equal(getCanonicalCacheUrl('https://nk.example.com/realdebrid=FAKE_RD_TOKEN_123456/stream/movie/tt0816692.json'), null);
+
+    const taFree = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'ta' })}/stream/movie/tt0816692.json`);
+    const enFree = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'en' })}/stream/movie/tt0816692.json`);
+    assert.ok(taFree && enFree);
+    assert.notEqual(taFree, enFree);
+  });
+
+  it('bypasses edge cache for subtitles when subdlApiKey is present and partitions otherwise', () => {
+    const privSub = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'ta', subdlApiKey: 'SUBDL_FAKE_KEY_123' })}/subtitles/movie/tt0816692.json`);
+    assert.equal(privSub, null);
+
+    const pubSub = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'ta' })}/subtitles/movie/tt0816692.json`);
+    assert.match(pubSub, /\/subtitles\/movie\/tt0816692\.json\/ta\//);
+  });
+
+  it('partitions manifest.json by host and bypasses personalized catalogs', () => {
+    const mA = getCanonicalCacheUrl('https://a.example.com/manifest.json');
+    const mB = getCanonicalCacheUrl('https://b.example.com/manifest.json');
+    assert.notEqual(mA, mB);
+
+    assert.equal(getCanonicalCacheUrl('https://nk.example.com/catalog/movie/calendar-videos.json'), null);
+    assert.equal(getCanonicalCacheUrl('https://nk.example.com/catalog/yt/yt_hub/genre=My%20Subscriptions%20(BYOA).json'), null);
+  });
+});
+
+describe('HTTP Handlers & Security Headers (handleFetch)', () => {
+  it('serves /configure with security headers, escaped feedback, TMDB key field, and 180+ language selector', async () => {
+    const res = await handleFetch(new Request('https://example.com/configure'));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+
+    const html = await res.text();
+    assert.match(html, /escHtml\(fb\.message\)/);
+    assert.match(html, /id="tmdb-apikey-input"/);
+    assert.match(html, /id="reinstall-notice"/);
+    assert.match(html, /value="ta"/);
+    assert.match(html, /loadFeedbackFromApi/);
+  });
+
+  it('marks Real-Debrid /stream/ responses as private, no-store, max-age=0', async () => {
+    const rdSeg = encodeCfg({ realDebrid: 'FAKE_RD_TOKEN_123456', region: 'IN' });
+    const res = await handleFetch(new Request(`https://example.com/${rdSeg}/stream/channel/tv:in_ndtv_24x7.json`));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'private, no-store, max-age=0');
+  });
+
+  it('omits raw client hashes from /api/stats recentActivity and protects /api/health errors', async () => {
+    const statsRes = await handleFetch(new Request('https://example.com/api/stats'));
+    assert.equal(statsRes.status, 200);
+    const stats = await statsRes.json();
+    assert.ok(Array.isArray(stats.recentActivity));
+    for (const item of stats.recentActivity) {
+      assert.equal('client' in item, false);
+    }
+
+    const healthRes = await handleFetch(new Request('https://example.com/api/health'));
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
+    const health = await healthRes.json();
+    assert.equal('lastError' in health, false);
+  });
+
+  it('returns generic 400 error on malformed POST /api/feedback JSON', async () => {
+    const res = await handleFetch(new Request('https://example.com/api/feedback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json'
+    }));
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.error, 'Invalid feedback submission.');
+  });
+});

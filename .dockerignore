@@ -8,3 +8,5 @@ backup_*
 .DS_Store
 .vercel
 .env*
+nightknight-player/
+.stats-salt

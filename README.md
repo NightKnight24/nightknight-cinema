@@ -54,7 +54,7 @@ short_description: All-in-One Stremio Addon (4K/RD, 80+ Subs, 2200+ Live TV)
 * **DRM-Free & YouTube Subtitles**: Native IMDb mapping for DRM-Free classics and automated `.vtt` caption track extraction for all YouTube videos and channels.
 
 ### 2. 🌍 Priority Language, Dubbing & Best Stream Sorter (v1.13.1)
-* **Preferred Audio & Subtitle Language (`prefLang`)**: Choose from 14 major languages (English, Spanish, French, German, Italian, Portuguese, Hindi, Japanese, Korean, Russian, Dutch, Polish, Turkish, Arabic) or *Any Language*. Subtitles and audio tracks matching your language are placed at the very top.
+* **Preferred Audio & Subtitle Language (`prefLang`)**: Choose from 15 featured languages (English, Spanish, French, German, Italian, Portuguese, Hindi, Tamil, Japanese, Korean, Russian, Dutch, Polish, Turkish, Arabic), **180+ ISO 639-1 languages**, or *Any Language*. Subtitles and audio tracks matching your language are placed at the very top, with optional multi-source SubDL subtitle lookup when configured.
 * **Smart Dubbing Priority Modes (`dubPref`)**:
   * ⚡ **Smart Best Match (`dub_or_orig`)**: Balances your preferred language with best speed, Debrid availability, and 1080p/4K resolution.
   * 🎙️ **Dubbed Priority (`dub_first`)**: Ranks Dubbed & Multi-Audio releases in your preferred language at the very top.
