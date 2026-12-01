@@ -211,6 +211,30 @@ describe('Issue #3 Stream Ranking, Language Disambiguation & HONEST Fallbacks', 
     assert.equal(ranked[0].url, 'https://rd.example.com/hollywood-unmarked-4k.mkv');
     assert.equal(ranked[ranked.length - 1].url, 'https://rd.example.com/ru-4k.mkv');
   });
+
+  it('does not classify P2P infoHash streams mentioning TorBox or [RD] in metadata as RD CLOUD DOWNLOAD', () => {
+    const rawStreams = [
+      {
+        name: '[TORRENT🧲] Comet 1080p',
+        title: 'Show.S01E01.1080p.WEB-DL.H264.mkv\n💾 1.5 GB 🔎 StremThru|TorBox [RD]',
+        infoHash: '2222222222222222222222222222222222222222',
+        fileIdx: 0,
+        behaviorHints: { videoSize: 1610612736 }
+      },
+      {
+        name: 'TorrentClaw\n1080p',
+        title: 'Show.S01E01.1080p.BluRay.x264.mkv\n👤 450 💾 1.8 GB',
+        infoHash: '3333333333333333333333333333333333333333',
+        fileIdx: 0
+      }
+    ];
+
+    const ranked = optimizeAndRankStreams(rawStreams, { prefLang: 'en', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'series', 'tt0903747:1:1');
+    for (const s of ranked) {
+      assert.doesNotMatch(s.name, /RD CLOUD DOWNLOAD/i);
+    }
+    assert.equal(ranked[0].infoHash, '3333333333333333333333333333333333333333');
+  });
 });
 
 describe('Episode & Movie Year Filters', () => {

@@ -6939,11 +6939,11 @@ function optimizeAndRankStreams(rawStreams, userConfig = DEFAULT_USER_CONFIG, ty
       const wordMatch = combinedText.match(/\b(Real-Debrid|AllDebrid|TorBox|Premiumize|EasyDebrid|Debrid-Link|Offcloud|Usenet)\b/i);
       debridProvider = wordMatch[1];
     }
-    const isDebrid = Boolean(debridProvider);
+    const isDirectHttp = Boolean(s.url && /^https?:\/\//i.test(s.url) && !s.infoHash);
+    const isDebrid = Boolean(debridProvider) && isDirectHttp;
     const isDebridCached = isDebrid
       && /\[(RD|AD|TB|PM|ED|DL|OC|PP|PIO)(?:\+|\s*⚡\uFE0F?|\s*🌩\uFE0F?)\]|⚡\uFE0F?\s*\[(RD|AD|TB|PM|ED|DL|OC|PP|PIO)\]/i.test(combinedText)
       && !/download|⬇|⏳|☁/i.test(combinedText);
-    const isDirectHttp = Boolean(s.url && /^https?:\/\//i.test(s.url) && !s.infoHash);
 
     // Parse Seeders (supports 👤, 👥 emoji, behaviorHints.seeders, or text Seeds:/Seeders:)
     const seedMatch = title.match(/[👤👥]\s*(\d+)/) || title.match(/\b(?:seeds?|seeders?)\s*[:=]\s*(\d+)/i);
