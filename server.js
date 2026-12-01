@@ -7265,9 +7265,9 @@ async function verifyTopRdStreams(streams, maxProbe = 12) {
   const probeOne = async (st) => {
     if (!st || !st.url || !/^https?:\/\//i.test(st.url)) return { st, alive: true };
     if (!isSafeUpstream(st.url)) return { st, alive: false };
-    // Never probe ElfHosted/Meteor RD unrestrict proxies from Cloudflare Worker IP:
+    // Never probe ElfHosted/Meteor/Comet/StremThru/Peerflix RD unrestrict proxies from Cloudflare Worker IP:
     // hitting /playback/ from Worker IP triggers "Opened on a different connection" IP locks and RD rate limits.
-    if (/(?:stremthru|comet|jackettio)\.elfhosted\.com|meteorfortheweebs\.midnightignite\.me/i.test(st.url)) {
+    if (/(?:stremthru|comet|jackettio)\.elfhosted\.com|meteorfortheweebs\.midnightignite\.me|comet\.feels\.legal|stremthru\.13377001\.xyz|addon\.peerflix\.mov/i.test(st.url)) {
       return { st, alive: true };
     }
     if (probedCount >= maxProbe) return { st, alive: true };
@@ -7707,9 +7707,27 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
 
     const dedupedMap = new Map();
     const wave1Targets = [];
+    const activeDubPref = (userConfig && userConfig.dubPref) ? userConfig.dubPref : 'dub_or_orig';
+    const cometBasePayload = (debridService, debridApiKey, cachedOnly) => encodeBase64Json({
+      maxResultsPerResolution: 5,
+      maxSize: 0,
+      cachedOnly,
+      removeTrash: true,
+      resultFormat: ['all'],
+      debridService,
+      debridApiKey,
+      debridStreamProxyPassword: '',
+      languages: { required: [], exclude: [], preferred: [prefLang === 'any' ? 'en' : prefLang] },
+      resolutions: {},
+      options: { remove_ranks_under: -10000000000, allow_english_in_languages: false, remove_unknown_languages: false }
+    });
+    const stRdB64 = activeRdToken ? encodeBase64Json({ stores: [{ c: 'rd', t: activeRdToken }] }) : '';
+    const cometRdB64 = activeRdToken ? cometBasePayload('realdebrid', activeRdToken, true) : '';
+    const stP2pB64 = !activeRdToken ? encodeBase64Json({ stores: [{ c: 'p2p', t: '' }] }) : '';
+    const cometP2pB64 = !activeRdToken ? cometBasePayload('torrent', '', false) : '';
 
     if (activeRdToken) {
-      // Real-Debrid Mode Wave 1: 3 independent non-ElfHosted scrapers (avoid ElfHosted slate/IP-lock links)
+      // Real-Debrid Mode Wave 1: 6 independent non-ElfHosted scrapers (avoid ElfHosted slate/IP-lock links)
       const meteorRdB64 = encodeBase64UrlJson({
         debridService: 'realdebrid',
         debridApiKey: activeRdToken
@@ -7729,8 +7747,26 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
         `https://torrentsdb.com/${tdbRdB64}/stream/${type}/${imdbTarget}.json`,
         5000
       ));
+
+      wave1Targets.push(fetchScraperStreams(
+        'Peerflix RD',
+        `https://addon.peerflix.mov/realdebrid=${encodeURIComponent(activeRdToken)}/stream/${type}/${imdbTarget}.json`,
+        5000
+      ));
+
+      wave1Targets.push(fetchScraperStreams(
+        'Comet Fast RD',
+        `https://comet.feels.legal/${cometRdB64}/stream/${type}/${imdbTarget}.json`,
+        5000
+      ));
+
+      wave1Targets.push(fetchScraperStreams(
+        'StremThru Torz Direct RD',
+        `https://stremthru.13377001.xyz/stremio/torz/${stRdB64}/stream/${type}/${imdbTarget}.json`,
+        5000
+      ));
     } else {
-      // Free Tokenless Mode Wave 1: 4 independent non-ElfHosted P2P scrapers
+      // Free Tokenless Mode Wave 1: 7 independent non-ElfHosted P2P scrapers
       wave1Targets.push(fetchScraperStreams(
         'Torrentio',
         `${scraperBase}/stream/${type}/${imdbTarget}.json`,
@@ -7751,38 +7787,52 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
 
       wave1Targets.push(fetchScraperStreams(
         'Peerflix',
-        `https://peerflix.mov/stream/${type}/${imdbTarget}.json`,
-        4500
+        `https://addon.peerflix.mov/stream/${type}/${imdbTarget}.json`,
+        5000
+      ));
+
+      wave1Targets.push(fetchScraperStreams(
+        'Meteor P2P',
+        `https://meteorfortheweebs.midnightignite.me/stream/${type}/${imdbTarget}.json`,
+        5000
+      ));
+
+      wave1Targets.push(fetchScraperStreams(
+        'StremThru Torz Direct',
+        `https://stremthru.13377001.xyz/stremio/torz/${stP2pB64}/stream/${type}/${imdbTarget}.json`,
+        5000
+      ));
+
+      wave1Targets.push(fetchScraperStreams(
+        'Comet Fast',
+        `https://comet.feels.legal/${cometP2pB64}/stream/${type}/${imdbTarget}.json`,
+        5000
       ));
     }
 
     const wave1Settled = await Promise.allSettled(wave1Targets);
     let { firstErrorStatus, firstErrorMsg } = mergeScraperResults(wave1Settled, activeRdToken, dedupedMap);
 
-    // Wave 2 Conditional Backup: only invoke extra ElfHosted endpoints if Wave 1 returned < 8 unique streams
-    if (dedupedMap.size < 8) {
+    let wave1PrefMatches = 0;
+    if (prefLang !== 'any' && prefLang !== 'en') {
+      for (const st of dedupedMap.values()) {
+        const txt = `${st.name || ''} ${st.title || ''} ${st.description || ''} ${st.behaviorHints?.filename || ''}`;
+        if (analyzeStreamLanguageAndDub(txt, prefLang, activeDubPref).hasPrefMatch) {
+          wave1PrefMatches++;
+        }
+      }
+    }
+
+    // Wave 2 Conditional Backup: invoke extra ElfHosted endpoints if Wave 1 returned < 8 unique streams or < 3 preferred non-English matches
+    if (dedupedMap.size < 8 || (prefLang !== 'any' && prefLang !== 'en' && wave1PrefMatches < 3)) {
       const wave2Targets = [];
       if (activeRdToken) {
-        const stRdB64 = encodeBase64Json({ stores: [{ c: 'rd', t: activeRdToken }] });
         wave2Targets.push(fetchScraperStreams(
           'StremThru Torz RD',
           `https://stremthru.elfhosted.com/stremio/torz/${stRdB64}/stream/${type}/${imdbTarget}.json`,
           5000
         ));
 
-        const cometRdB64 = encodeBase64Json({
-          maxResultsPerResolution: 5,
-          maxSize: 0,
-          cachedOnly: true,
-          removeTrash: true,
-          resultFormat: ['all'],
-          debridService: 'realdebrid',
-          debridApiKey: activeRdToken,
-          debridStreamProxyPassword: '',
-          languages: { required: [], exclude: [], preferred: [prefLang === 'any' ? 'en' : prefLang] },
-          resolutions: {},
-          options: { remove_ranks_under: -10000000000, allow_english_in_languages: false, remove_unknown_languages: false }
-        });
         wave2Targets.push(fetchScraperStreams(
           'Comet RD',
           `https://comet.elfhosted.com/${cometRdB64}/stream/${type}/${imdbTarget}.json`,
@@ -7811,7 +7861,6 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
           5000
         ));
       } else {
-        const stP2pB64 = encodeBase64Json({ stores: [{ c: 'p2p', t: '' }] });
         wave2Targets.push(fetchScraperStreams(
           'StremThru Torz',
           `https://stremthru.elfhosted.com/stremio/torz/${stP2pB64}/stream/${type}/${imdbTarget}.json`,
