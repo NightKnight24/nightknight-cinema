@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import zlib from 'node:zlib';
 
 import {
   decodeUserConfig,
@@ -8,12 +9,51 @@ import {
   doesStreamMatchSeriesEpisode,
   doesStreamMatchMovieYear,
   sortSubtitlesByPrefLang,
+  extractSrtFromZipBuffer,
   handleFetch
 } from '../server.js';
 import { getCanonicalCacheUrl } from '../worker.js';
 
 function encodeCfg(obj) {
   return Buffer.from(JSON.stringify(obj), 'utf-8').toString('base64url');
+}
+
+function buildTestZip(filename, contentStr, declaredUncompSize = null) {
+  const nameBuf = Buffer.from(filename, 'utf8');
+  const rawBuf = Buffer.from(contentStr, 'utf8');
+  const compBuf = zlib.deflateRawSync(rawBuf);
+  const uncompSize = declaredUncompSize !== null ? declaredUncompSize : rawBuf.length;
+
+  const lfh = Buffer.alloc(30 + nameBuf.length);
+  lfh.writeUInt32LE(0x04034b50, 0);
+  lfh.writeUInt16LE(20, 4);
+  lfh.writeUInt16LE(0, 6);
+  lfh.writeUInt16LE(8, 8);
+  lfh.writeUInt32LE(compBuf.length, 18);
+  lfh.writeUInt32LE(uncompSize, 22);
+  lfh.writeUInt16LE(nameBuf.length, 26);
+  nameBuf.copy(lfh, 30);
+
+  const cdOffset = lfh.length + compBuf.length;
+  const cdh = Buffer.alloc(46 + nameBuf.length);
+  cdh.writeUInt32LE(0x02014b50, 0);
+  cdh.writeUInt16LE(20, 4);
+  cdh.writeUInt16LE(20, 6);
+  cdh.writeUInt16LE(8, 10);
+  cdh.writeUInt32LE(compBuf.length, 20);
+  cdh.writeUInt32LE(uncompSize, 24);
+  cdh.writeUInt16LE(nameBuf.length, 28);
+  cdh.writeUInt32LE(0, 42);
+  nameBuf.copy(cdh, 46);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdh.length, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+
+  return Buffer.concat([lfh, compBuf, cdh, eocd]);
 }
 
 describe('decodeUserConfig & Open ISO 639-1 Languages', () => {
@@ -31,14 +71,16 @@ describe('decodeUserConfig & Open ISO 639-1 Languages', () => {
     assert.equal(cfg.invalidPrefLang, 'zzz');
   });
 
-  it('decodes subdlApiKey and tmdbApiKey cleanly', () => {
+  it('decodes subdlApiKey, subsourceApiKey, and tmdbApiKey cleanly', () => {
     const cfg = decodeUserConfig(encodeCfg({
       prefLang: 'ta',
       subdlApiKey: 'subdl_test_key_123456',
+      subsourceApiKey: 'subsrc_test_key_123456',
       tmdbApiKey: 'tmdb_test_key_123456'
     }));
     assert.equal(cfg.prefLang, 'ta');
     assert.equal(cfg.subdlApiKey, 'subdl_test_key_123456');
+    assert.equal(cfg.subsourceApiKey, 'subsrc_test_key_123456');
     assert.equal(cfg.tmdbApiKey, 'tmdb_test_key_123456');
   });
 });
@@ -144,6 +186,31 @@ describe('Issue #3 Stream Ranking, Language Disambiguation & HONEST Fallbacks', 
     const taFallback = optimizeAndRankStreams(malayalamStream, { prefLang: 'ta', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt1234567');
     assert.match(taFallback[0].name + taFallback[0].title, /No Tamil/i);
   });
+
+  it('keeps unmarked Hollywood RD 4K above explicitly tagged English P2P and Russian RD 4K when prefLang=en', () => {
+    const rawStreams = [
+      {
+        name: 'Torrentio P2P\n1080p',
+        title: 'Inception.2010.1080p.BluRay.English.x264\n👤 90 💾 2.4 GB',
+        infoHash: '1111111111111111111111111111111111111111',
+        fileIdx: 0
+      },
+      {
+        name: 'Torrentio [RD+]\n4K UHD',
+        title: 'Inception.2010.2160p.WEB-DL.DDP5.1.Atmos.H265-GROUP\n👤 240 💾 22.1 GB',
+        url: 'https://rd.example.com/hollywood-unmarked-4k.mkv'
+      },
+      {
+        name: 'Torrentio [RD+]\n4K UHD',
+        title: 'Inception.2010.2160p.WEB-DL.RUS.RuTracker.H265\n👤 180 💾 18.0 GB',
+        url: 'https://rd.example.com/ru-4k.mkv'
+      }
+    ];
+
+    const ranked = optimizeAndRankStreams(rawStreams, { prefLang: 'en', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt1375666');
+    assert.equal(ranked[0].url, 'https://rd.example.com/hollywood-unmarked-4k.mkv');
+    assert.equal(ranked[ranked.length - 1].url, 'https://rd.example.com/ru-4k.mkv');
+  });
 });
 
 describe('Episode & Movie Year Filters', () => {
@@ -201,9 +268,15 @@ describe('Cloudflare Worker Edge Cache Privacy & Partitioning', () => {
     assert.notEqual(taFree, enFree);
   });
 
-  it('bypasses edge cache for subtitles when subdlApiKey is present and partitions otherwise', () => {
-    const privSub = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'ta', subdlApiKey: 'SUBDL_FAKE_KEY_123' })}/subtitles/movie/tt0816692.json`);
-    assert.equal(privSub, null);
+  it('bypasses edge cache for subtitles when subdlApiKey or subsourceApiKey is present and for /api/subsource-srt/', () => {
+    const privSubdl = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'ta', subdlApiKey: 'SUBDL_FAKE_KEY_123' })}/subtitles/movie/tt0816692.json`);
+    assert.equal(privSubdl, null);
+
+    const privSubsource = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'ta', subsourceApiKey: 'SUBSRC_FAKE_KEY_123' })}/subtitles/movie/tt0816692.json`);
+    assert.equal(privSubsource, null);
+
+    const privSubsourceSrt = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ subsourceApiKey: 'SUBSRC_FAKE_KEY_123' })}/api/subsource-srt/12345.srt`);
+    assert.equal(privSubsourceSrt, null);
 
     const pubSub = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'ta' })}/subtitles/movie/tt0816692.json`);
     assert.match(pubSub, /\/subtitles\/movie\/tt0816692\.json\/ta\//);
@@ -229,10 +302,29 @@ describe('HTTP Handlers & Security Headers (handleFetch)', () => {
 
     const html = await res.text();
     assert.match(html, /escHtml\(fb\.message\)/);
+    assert.match(html, /id="subsource-apikey-input"/);
     assert.match(html, /id="tmdb-apikey-input"/);
     assert.match(html, /id="reinstall-notice"/);
     assert.match(html, /value="ta"/);
     assert.match(html, /loadFeedbackFromApi/);
+  });
+
+  it('extracts deflated SRT from ZIP buffers, accepts raw SRT, and rejects oversized ZIP entries', () => {
+    const sampleSrt = '1\r\n00:00:01,000 --> 00:00:03,000\r\nவணக்கம் நண்பா\r\n';
+    const zipBuf = buildTestZip('Tamil.Subs.srt', sampleSrt);
+    assert.equal(extractSrtFromZipBuffer(zipBuf), sampleSrt);
+    assert.equal(extractSrtFromZipBuffer(Buffer.from(sampleSrt, 'utf8')), sampleSrt);
+
+    const oversizedZip = buildTestZip('bomb.srt', sampleSrt, 5 * 1024 * 1024);
+    assert.equal(extractSrtFromZipBuffer(oversizedZip), null);
+  });
+
+  it('requires subsourceApiKey on /api/subsource-srt/ and marks response private, no-store', async () => {
+    const res = await handleFetch(new Request('https://example.com/api/subsource-srt/12345.srt'));
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.get('cache-control'), 'private, no-store, max-age=0');
+    const body = await res.json();
+    assert.equal(body.error, 'SubSource API key required');
   });
 
   it('marks Real-Debrid /stream/ responses as private, no-store, max-age=0', async () => {

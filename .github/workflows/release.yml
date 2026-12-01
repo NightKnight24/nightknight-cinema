@@ -44,6 +44,7 @@ jobs:
 
   docker-package:
     name: 📦 Build & Publish GitHub Container Package
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code

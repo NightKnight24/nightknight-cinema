@@ -2027,6 +2027,7 @@ const DEFAULT_USER_CONFIG = {
   twitchFollows: '',
   twitchClientId: '',
   subdlApiKey: '',
+  subsourceApiKey: '',
   prefLang: 'en',
   invalidPrefLang: '',
   dubPref: 'dub_or_orig',
@@ -2106,6 +2107,12 @@ function decodeUserConfig(segment) {
         const cleanSubdlKey = json.subdlApiKey.trim();
         if (/^[A-Za-z0-9_-]{10,128}$/.test(cleanSubdlKey)) {
           cfg.subdlApiKey = cleanSubdlKey;
+        }
+      }
+      if (typeof json.subsourceApiKey === 'string') {
+        const cleanSubsourceKey = json.subsourceApiKey.trim();
+        if (/^[A-Za-z0-9._-]{6,128}$/.test(cleanSubsourceKey)) {
+          cfg.subsourceApiKey = cleanSubsourceKey;
         }
       }
       if (typeof json.tmdbApiKey === 'string') {
@@ -6860,7 +6867,8 @@ function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = '
     langKey = `${cleanPref}_std`;
   }
 
-  return { langScoreDelta, langBadge, langKey, hasPrefMatch, hasPrefLang, hasPrefSub, isHeavyRuPack };
+  const isNeutralUnmarked = detectedAudioLangs.length === 0 && !isHeavyRuPack && !hasOtherForeignAudioOnly;
+  return { langScoreDelta, langBadge, langKey, hasPrefMatch, hasPrefLang, hasPrefSub, isHeavyRuPack, isNeutralUnmarked };
 }
 
 function extractCinemaBadges(text = '') {
@@ -6991,11 +6999,11 @@ function optimizeAndRankStreams(rawStreams, userConfig = DEFAULT_USER_CONFIG, ty
 
     // Extract Home Cinema Badges (Audio/Video/Edition) & Language/Dubbing Priority
     const badgesObj = extractCinemaBadges(fullStreamText);
-    const { langScoreDelta, langBadge, langKey, hasPrefMatch, hasPrefLang, hasPrefSub, isHeavyRuPack } = analyzeStreamLanguageAndDub(fullStreamText, prefLang, dubPref);
+    const { langScoreDelta, langBadge, langKey, hasPrefMatch, hasPrefLang, hasPrefSub, isHeavyRuPack, isNeutralUnmarked } = analyzeStreamLanguageAndDub(fullStreamText, prefLang, dubPref);
     const cinemaHighlights = [...badgesObj.video, ...badgesObj.audio, ...badgesObj.edition];
     const cinemaTag = cinemaHighlights.length > 0 ? ` • ${cinemaHighlights.slice(0, 3).join(' ')}` : '';
     const prefTierBoost = (prefLang !== 'any' && !isHeavyRuPack)
-      ? (hasPrefLang ? 250000 : (hasPrefSub ? 120000 : 0))
+      ? ((hasPrefLang || (prefLang === 'en' && isNeutralUnmarked)) ? 250000 : (hasPrefSub ? 120000 : 0))
       : 0;
 
     // Calculate Speed & Buffer-Free Score
@@ -7397,7 +7405,7 @@ async function fetchScraperStreams(label, url, timeoutMs = 5200) {
 }
 
 // Handle Streams Request
-async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl = '') {
+async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl = '', baseUrl = '') {
   if (id.startsWith('tv:')) {
     STATS.tvGuideRequests = (STATS.tvGuideRequests || 0) + 1;
     STATS.drmFreeRequests = (STATS.drmFreeRequests || 0) + 1;
@@ -7517,7 +7525,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
     if (!foundMovie) return [];
 
     const drmSubs = await Promise.race([
-      handleSubtitles('movie', id, '', userConfig).catch(() => []),
+      handleSubtitles('movie', id, '', userConfig, rootUrl, baseUrl).catch(() => []),
       new Promise(resolve => setTimeout(() => resolve([]), 2500))
     ]);
     const drmSubsSlice = Array.isArray(drmSubs) && drmSubs.length > 0 ? drmSubs.slice(0, 30) : null;
@@ -7693,7 +7701,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
     }
 
     const inlineSubPromise = Promise.race([
-      handleSubtitles(type, imdbTarget, '', userConfig, rootUrl).catch(() => []),
+      handleSubtitles(type, imdbTarget, '', userConfig, rootUrl, baseUrl).catch(() => []),
       new Promise(resolve => setTimeout(() => resolve([]), 2800))
     ]);
 
@@ -8376,7 +8384,178 @@ async function fetchSubdlSubtitles(type, cleanId, prefLang = 'en', apiKey = '', 
   }
 }
 
-async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USER_CONFIG, rootUrl = '') {
+const MAX_SUBSOURCE_SRT_BYTES = 2 * 1024 * 1024;
+function extractSrtFromZipBuffer(buf) {
+  if (!buf || buf.length < 4) return null;
+  if (buf[0] !== 0x50 || buf[1] !== 0x4b) {
+    if (buf.length > MAX_SUBSOURCE_SRT_BYTES) return null;
+    const rawText = buf.toString('utf8').replace(/^\uFEFF/, '');
+    if (rawText.includes('-->') || /^\s*\d+\r?\n\d{2}:\d{2}:\d{2}/m.test(rawText)) {
+      return rawText;
+    }
+    return null;
+  }
+
+  const candidates = [];
+  let cdOffset = -1;
+  let cdTotal = 0;
+  const eocdMin = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= eocdMin; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      cdTotal = buf.readUInt16LE(i + 10);
+      cdOffset = buf.readUInt32LE(i + 16);
+      break;
+    }
+  }
+
+  if (cdOffset >= 0 && cdOffset + 46 <= buf.length) {
+    let pos = cdOffset;
+    for (let n = 0; n < cdTotal && pos + 46 <= buf.length; n++) {
+      if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+      const compMethod = buf.readUInt16LE(pos + 10);
+      const compSize = buf.readUInt32LE(pos + 20);
+      const uncompSize = buf.readUInt32LE(pos + 24);
+      const nameLen = buf.readUInt16LE(pos + 28);
+      const extraLen = buf.readUInt16LE(pos + 30);
+      const commentLen = buf.readUInt16LE(pos + 32);
+      const localOffset = buf.readUInt32LE(pos + 42);
+      const nameStart = pos + 46;
+      const fileName = nameStart + nameLen <= buf.length ? buf.subarray(nameStart, nameStart + nameLen).toString('utf8') : '';
+      pos = nameStart + nameLen + extraLen + commentLen;
+
+      if (!fileName || fileName.endsWith('/')) continue;
+      if (compMethod !== 0 && compMethod !== 8) continue;
+      if (uncompSize > MAX_SUBSOURCE_SRT_BYTES || compSize > MAX_SUBSOURCE_SRT_BYTES) continue;
+      if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) continue;
+      const lNameLen = buf.readUInt16LE(localOffset + 26);
+      const lExtraLen = buf.readUInt16LE(localOffset + 28);
+      const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+      if (dataStart + compSize > buf.length) continue;
+      candidates.push({ fileName, compMethod, compSize, uncompSize, dataStart });
+    }
+  }
+
+  if (candidates.length === 0) {
+    let pos = 0;
+    while (pos + 30 <= buf.length) {
+      if (buf.readUInt32LE(pos) !== 0x04034b50) break;
+      const compMethod = buf.readUInt16LE(pos + 8);
+      const compSize = buf.readUInt32LE(pos + 18);
+      const uncompSize = buf.readUInt32LE(pos + 22);
+      const nameLen = buf.readUInt16LE(pos + 26);
+      const extraLen = buf.readUInt16LE(pos + 28);
+      const dataStart = pos + 30 + nameLen + extraLen;
+      const fileName = pos + 30 + nameLen <= buf.length ? buf.subarray(pos + 30, pos + 30 + nameLen).toString('utf8') : '';
+      if (compSize === 0 && (buf.readUInt16LE(pos + 6) & 0x08) !== 0) break;
+      if (dataStart + compSize > buf.length) break;
+      if (fileName && !fileName.endsWith('/') && (compMethod === 0 || compMethod === 8) && uncompSize <= MAX_SUBSOURCE_SRT_BYTES && compSize <= MAX_SUBSOURCE_SRT_BYTES) {
+        candidates.push({ fileName, compMethod, compSize, uncompSize, dataStart });
+      }
+      pos = dataStart + compSize;
+    }
+  }
+
+  const ranked = candidates
+    .filter(c => /\.(?:srt|vtt)$/i.test(c.fileName))
+    .sort((a, b) => (a.fileName.toLowerCase().endsWith('.srt') ? 0 : 1) - (b.fileName.toLowerCase().endsWith('.srt') ? 0 : 1));
+
+  for (const entry of ranked) {
+    try {
+      const payload = buf.subarray(entry.dataStart, entry.dataStart + entry.compSize);
+      const out = entry.compMethod === 0 ? payload : zlib.inflateRawSync(payload, { maxOutputLength: MAX_SUBSOURCE_SRT_BYTES });
+      if (!out || out.length === 0 || out.length > MAX_SUBSOURCE_SRT_BYTES) continue;
+      return out.toString('utf8').replace(/^\uFEFF/, '');
+    } catch (_) {}
+  }
+  return null;
+}
+
+const SUBSOURCE_LANG_MAP = {
+  en: 'english', ta: 'tamil', hi: 'hindi', ml: 'malayalam', te: 'telugu', kn: 'kannada', bn: 'bengali',
+  fa: 'farsi_persian', pt: 'portuguese', es: 'spanish', fr: 'french', de: 'german', it: 'italian',
+  ja: 'japanese', ko: 'korean', ru: 'russian', ar: 'arabic', zh: 'chinese', tr: 'turkish', pl: 'polish',
+  nl: 'dutch', el: 'greek', vi: 'vietnamese', th: 'thai', id: 'indonesian', ms: 'malay', uk: 'ukrainian',
+  he: 'hebrew', ro: 'romanian', cs: 'czech', sv: 'swedish', no: 'norwegian', da: 'danish', fi: 'finnish',
+  hu: 'hungarian', bg: 'bulgarian', hr: 'croatian', sr: 'serbian', sk: 'slovak'
+};
+
+function getSubsourceLanguageName(isoCode = 'en') {
+  const c = String(isoCode || 'en').trim().toLowerCase();
+  if (!c || c === 'any') return '';
+  if (SUBSOURCE_LANG_MAP[c]) return SUBSOURCE_LANG_MAP[c];
+  const label = getIsoLangLabel(c).toLowerCase().replace(/[^a-z]+/g, '_').replace(/^_+|_+$/g, '');
+  return label && label !== c ? label : '';
+}
+
+async function fetchSubsourceSubtitles(type, cleanId, prefLang = 'en', apiKey = '', filename = '', baseUrl = '') {
+  const key = String(apiKey || '').trim();
+  const safeBase = String(baseUrl || '').replace(/\/+$/, '');
+  if (!key || !safeBase) return [];
+  try {
+    const parts = String(cleanId || '').split(':');
+    const imdbBase = parts[0];
+    if (!/^tt\d+$/.test(imdbBase)) return [];
+    const reqSeason = parts[1] ? parseInt(parts[1], 10) : 0;
+
+    const searchRes = await fetch(`https://api.subsource.net/api/v1/movies/search?searchType=imdb&imdb=${encodeURIComponent(imdbBase)}`, {
+      headers: { 'X-API-Key': key, Accept: 'application/json' },
+      signal: AbortSignal.timeout(3000)
+    });
+    if (!searchRes.ok) return [];
+    const searchData = await searchRes.json();
+    const movieList = Array.isArray(searchData?.data) ? searchData.data : (Array.isArray(searchData?.movies) ? searchData.movies : []);
+    if (movieList.length === 0) return [];
+
+    let pickedMovie = movieList[0];
+    if (type === 'series' && reqSeason > 0) {
+      const seasonMatch = movieList.find(m => Number(m?.season) === reqSeason);
+      if (seasonMatch) pickedMovie = seasonMatch;
+    }
+    const movieId = pickedMovie?.movieId ?? pickedMovie?.id;
+    if (!movieId) return [];
+
+    const qp = new URLSearchParams({
+      movieId: String(movieId),
+      limit: '25'
+    });
+    const subsourceLang = getSubsourceLanguageName(prefLang);
+    if (subsourceLang) qp.set('language', subsourceLang);
+
+    const subsRes = await fetch(`https://api.subsource.net/api/v1/subtitles?${qp.toString()}`, {
+      headers: { 'X-API-Key': key, Accept: 'application/json' },
+      signal: AbortSignal.timeout(3000)
+    });
+    if (!subsRes.ok) return [];
+    const subsData = await subsRes.json();
+    const subs = Array.isArray(subsData?.data) ? subsData.data : (Array.isArray(subsData?.subtitles) ? subsData.subtitles : []);
+    const out = [];
+
+    for (const item of subs) {
+      if (!item) continue;
+      const rawSubId = String(item.subtitleId ?? item.id ?? '').trim();
+      if (!/^\d{1,12}$/.test(rawSubId)) continue;
+      const rawLang = String(item.language || prefLang || 'eng').toLowerCase() === 'farsi_persian' ? 'persian' : (item.language || prefLang || 'eng');
+      const langCode = normalizeSubLangToIso639_2(rawLang);
+      const releaseName = String(item.releaseInfo || item.releaseName || item.name || (Array.isArray(item.release_info) ? item.release_info.join(' ') : '') || '');
+      const syncScore = filename ? computeSubtitleSyncScore(releaseName, filename) : 0;
+
+      out.push({
+        url: `${safeBase}/api/subsource-srt/${rawSubId}.srt`,
+        lang: langCode,
+        _hashMatch: false,
+        _syncScore: syncScore,
+        _fileName: releaseName,
+        _downloads: Number(item.downloads || 0),
+        _subFormat: 'srt'
+      });
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USER_CONFIG, rootUrl = '', baseUrl = '') {
   if (type !== 'movie' && type !== 'series' && type !== 'channel') return [];
 
   const prefLang = (userConfig && typeof userConfig === 'object' && isValidPrefLang(userConfig.prefLang))
@@ -8391,7 +8570,13 @@ async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USE
   const subdlKeyHash = subdlApiKey
     ? crypto.createHash('sha256').update(subdlApiKey).digest('hex').slice(0, 12)
     : 'none';
-  const cacheKey = `subtitles:v5:${type}:${id}:${extraStr}:${prefLang}:${subMode}:${subdlKeyHash}:${rootUrl ? 'r' : 'n'}`;
+  const subsourceApiKey = (userConfig && typeof userConfig === 'object' && typeof userConfig.subsourceApiKey === 'string')
+    ? userConfig.subsourceApiKey.trim()
+    : '';
+  const subsourceKeyHash = subsourceApiKey
+    ? crypto.createHash('sha256').update(subsourceApiKey).digest('hex').slice(0, 12)
+    : 'none';
+  const cacheKey = `subtitles:v6:${type}:${id}:${extraStr}:${prefLang}:${subMode}:${subdlKeyHash}:${subsourceKeyHash}:${rootUrl ? 'r' : 'n'}:${baseUrl ? 'b' : 'n'}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
@@ -8476,12 +8661,16 @@ async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USE
   const subdlPromise = (subdlApiKey && subMode !== 'signs_only')
     ? fetchSubdlSubtitles(effectiveType, cleanId, prefLang, subdlApiKey, filename)
     : Promise.resolve([]);
+  const subsourcePromise = (subsourceApiKey && subMode !== 'signs_only' && baseUrl)
+    ? fetchSubsourceSubtitles(effectiveType, cleanId, prefLang, subsourceApiKey, filename, baseUrl)
+    : Promise.resolve([]);
 
-  const [v3Results, initialRestSubs, hashRestSubs, subdlSubs] = await Promise.all([
+  const [v3Results, initialRestSubs, hashRestSubs, subdlSubs, subsourceSubs] = await Promise.all([
     Promise.allSettled(v3Promises),
     restPromise,
     hashRestPromise,
-    subdlPromise
+    subdlPromise,
+    subsourcePromise
   ]);
 
   let collectedV3 = [];
@@ -8606,10 +8795,11 @@ async function handleSubtitles(type, id, extraStr = '', userConfig = DEFAULT_USE
     return formattedSigns;
   }
 
-  // 5. Merge regular SRT/V3/SubDL subtitles (excluding raw .ass URLs that fail on TV players)
+  // 5. Merge regular SRT/V3/SubDL/SubSource subtitles (excluding raw .ass URLs that fail on TV players)
   const regularPool = [
     ...collectedV3,
     ...(Array.isArray(subdlSubs) ? subdlSubs : []),
+    ...(Array.isArray(subsourceSubs) ? subsourceSubs : []),
     ...restSubs.filter(s => s._subFormat !== 'ass' && s._subFormat !== 'ssa')
   ];
   const dedupedMap = new Map();
@@ -8684,7 +8874,7 @@ export async function handleRequest(req, res) {
     incomingPath = incomingPath.slice('/.netlify/functions/addon'.length) || '/';
   } else if (incomingPath.startsWith('/api/index.js')) {
     incomingPath = incomingPath.slice('/api/index.js'.length) || '/';
-  } else if (incomingPath.startsWith('/api') && !incomingPath.startsWith('/api/feedback') && !incomingPath.startsWith('/api/stats') && !incomingPath.startsWith('/api/health') && !incomingPath.startsWith('/api/sub-signs/')) {
+  } else if (incomingPath.startsWith('/api') && !incomingPath.startsWith('/api/feedback') && !incomingPath.startsWith('/api/stats') && !incomingPath.startsWith('/api/health') && !incomingPath.startsWith('/api/sub-signs/') && !incomingPath.startsWith('/api/subsource-srt/')) {
     incomingPath = incomingPath.slice('/api'.length) || '/';
   }
 
@@ -8797,6 +8987,44 @@ export async function handleRequest(req, res) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.end(signsSrt);
       return;
+    }
+
+    // Private SubSource ZIP-to-SRT Extractor Proxy
+    const subsourceSrtMatch = pathname.match(/^\/api\/subsource-srt\/(\d{1,12})\.srt$/);
+    if (subsourceSrtMatch) {
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      const key = String(userConfig?.subsourceApiKey || '').trim();
+      if (!key) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'SubSource API key required' }));
+        return;
+      }
+      const subId = subsourceSrtMatch[1];
+      try {
+        const dlRes = await fetch(`https://api.subsource.net/api/v1/subtitles/${subId}/download`, {
+          headers: { 'X-API-Key': key },
+          signal: AbortSignal.timeout(5000)
+        });
+        if (!dlRes.ok) {
+          res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('');
+          return;
+        }
+        const buf = Buffer.from(await dlRes.arrayBuffer());
+        const srtText = extractSrtFromZipBuffer(buf);
+        if (!srtText) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('');
+          return;
+        }
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end(srtText);
+        return;
+      } catch (_) {
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('');
+        return;
+      }
     }
 
     // Hugging Face Gradio Space readiness & health probes
@@ -9018,7 +9246,7 @@ export async function handleRequest(req, res) {
       }
       persistStats();
       const [, type, id] = streamMatch;
-      const streams = await handleStream(type, id, userConfig, rootUrl);
+      const streams = await handleStream(type, id, userConfig, rootUrl, baseUrl);
       const isMovieOrSeriesStream = id.startsWith('tt') || id.startsWith('tmdb:');
       const hasPlayable = Array.isArray(streams) && streams.some(st => st && (st.url || st.infoHash || (!isMovieOrSeriesStream && st.ytId)));
       if (userConfig && userConfig.realDebrid) {
@@ -9044,8 +9272,8 @@ export async function handleRequest(req, res) {
       let extraStr = rawExtra || '';
       try { extraStr = decodeURIComponent(extraStr); } catch (_) {}
       extraStr = extraStr.replace(/\//g, '&');
-      const subtitles = await handleSubtitles(type, id, extraStr, userConfig, rootUrl);
-      if (userConfig && userConfig.subdlApiKey) {
+      const subtitles = await handleSubtitles(type, id, extraStr, userConfig, rootUrl, baseUrl);
+      if (userConfig && (userConfig.subdlApiKey || userConfig.subsourceApiKey)) {
         res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       } else {
         res.setHeader('Cache-Control', 'public, max-age=43200, s-maxage=604800, stale-while-revalidate=604800');
@@ -9401,6 +9629,7 @@ function renderPrefLangOptions(selectedCode = 'en') {
       const initialTwitchFollows = escapeHtml(userConfig.twitchFollows || '');
       const initialTwitchClientId = escapeHtml(userConfig.twitchClientId || '');
       const initialSubdlApiKey = escapeHtml(userConfig.subdlApiKey || '');
+      const initialSubsourceApiKey = escapeHtml(userConfig.subsourceApiKey || '');
       const initialTmdbApiKey = escapeHtml(userConfig.tmdbApiKey || '');
       const hasUrlConfigSegment = Boolean(configSegment);
 
@@ -10064,7 +10293,9 @@ function renderPrefLangOptions(selectedCode = 'en') {
           <option value="signs_only" ${initialSubMode === 'signs_only' ? 'selected' : ''}>🪧 Signs &amp; Forced Subtitles Only (Best for Dubs &amp; On-Screen Text)</option>
         </select>
         <label style="font-size: 12px; color: #cbd5e1;">Optional SubDL API Key (Adds 90+ language SubDL catalog alongside OpenSubtitles):</label>
-        <input type="password" id="subdl-apikey-input" value="${initialSubdlApiKey}" placeholder="Optional SubDL API Key (from subdl.com account)" autocomplete="off">
+        <input type="password" id="subdl-apikey-input" value="${initialSubdlApiKey}" placeholder="Optional SubDL API Key (from subdl.com account)" autocomplete="off" style="margin-bottom: 10px;">
+        <label style="font-size: 12px; color: #cbd5e1;">Optional SubSource API Key (Adds 118-language SubSource / Subscene archive):</label>
+        <input type="password" id="subsource-apikey-input" value="${initialSubsourceApiKey}" placeholder="Optional SubSource API Key (from subsource.net account)" autocomplete="off">
         <div style="font-size: 11px; color: #94a3b8; margin-top: 8px; line-height: 1.4;">
           💬 Automatically ranks streams by your language, dubbing, resolution priority &amp; multi-indexer failover, demotes CAM/Screener rips, and puts matching UTF-8 subtitles (plus clean 🪧 Signs &amp; Forced tracks) at the top for every movie, series, anime, DRM-Free classic &amp; YouTube video.
         </div>
@@ -10383,6 +10614,7 @@ function renderPrefLangOptions(selectedCode = 'en') {
       const twitchFollows = document.getElementById('twitch-follows-input') ? document.getElementById('twitch-follows-input').value.trim() : '';
       const twitchClientId = document.getElementById('twitch-clientid-input') ? document.getElementById('twitch-clientid-input').value.trim() : '';
       const subdlApiKey = document.getElementById('subdl-apikey-input') ? document.getElementById('subdl-apikey-input').value.trim() : '';
+      const subsourceApiKey = document.getElementById('subsource-apikey-input') ? document.getElementById('subsource-apikey-input').value.trim() : '';
       const tmdbApiKey = document.getElementById('tmdb-apikey-input') ? document.getElementById('tmdb-apikey-input').value.trim() : '';
 
       try {
@@ -10391,7 +10623,7 @@ function renderPrefLangOptions(selectedCode = 'en') {
         }));
       } catch (_) {}
 
-      const isDefault = upstream === 'https://torrentio.strem.fun' && region === 'GB' && prefLang === 'en' && dubPref === 'dub_or_orig' && maxQuality === 'any' && subMode === 'all' && !hideRisk && !realDebrid && !youtubeSubs && !youtubeApiKey && !twitchFollows && !twitchClientId && !subdlApiKey && !tmdbApiKey;
+      const isDefault = upstream === 'https://torrentio.strem.fun' && region === 'GB' && prefLang === 'en' && dubPref === 'dub_or_orig' && maxQuality === 'any' && subMode === 'all' && !hideRisk && !realDebrid && !youtubeSubs && !youtubeApiKey && !twitchFollows && !twitchClientId && !subdlApiKey && !subsourceApiKey && !tmdbApiKey;
       const host = window.location.host;
 
       let href = 'stremio://' + host + '/manifest.json';
@@ -10406,6 +10638,7 @@ function renderPrefLangOptions(selectedCode = 'en') {
         if (twitchFollows) configObj.twitchFollows = twitchFollows;
         if (twitchClientId) configObj.twitchClientId = twitchClientId;
         if (subdlApiKey) configObj.subdlApiKey = subdlApiKey;
+        if (subsourceApiKey) configObj.subsourceApiKey = subsourceApiKey;
         if (tmdbApiKey) configObj.tmdbApiKey = tmdbApiKey;
 
         const configJson = JSON.stringify(configObj);
@@ -10443,7 +10676,7 @@ function renderPrefLangOptions(selectedCode = 'en') {
     if (document.getElementById('max-quality-select')) document.getElementById('max-quality-select').addEventListener('change', onSettingChange);
     if (document.getElementById('sub-mode-select')) document.getElementById('sub-mode-select').addEventListener('change', onSettingChange);
     document.getElementById('filter-buffer-risk').addEventListener('change', onSettingChange);
-    ['yt-subs-input', 'yt-apikey-input', 'twitch-follows-input', 'twitch-clientid-input', 'subdl-apikey-input', 'tmdb-apikey-input'].forEach(function(id) {
+    ['yt-subs-input', 'yt-apikey-input', 'twitch-follows-input', 'twitch-clientid-input', 'subdl-apikey-input', 'subsource-apikey-input', 'tmdb-apikey-input'].forEach(function(id) {
       var el = document.getElementById(id);
       if (el) el.addEventListener('input', onSettingChange);
     });
@@ -10806,6 +11039,7 @@ export {
   isSafeUpstream,
   doesStreamMatchSeriesEpisode,
   doesStreamMatchMovieYear,
-  sortSubtitlesByPrefLang
+  sortSubtitlesByPrefLang,
+  extractSrtFromZipBuffer
 };
 export default handleRequest;

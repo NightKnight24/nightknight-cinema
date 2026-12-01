@@ -45,9 +45,12 @@ function getCanonicalCacheUrl(requestUrl) {
   if (!endpoint) return null;
   const cfg = decodeEdgeConfig(configSegment);
 
-  // 0. Dynamic Signs SRT Extractor route
+  // 0. Dynamic Signs SRT Extractor & Private SubSource SRT Proxy routes
   if (endpoint === 'api' && pathSegments[1] === 'sub-signs' && pathSegments[2]) {
     return `https://nightknight-cache.internal/v3/api/sub-signs/${pathSegments.slice(2).join('/')}`;
+  }
+  if (endpoint === 'api' && pathSegments[1] === 'subsource-srt') {
+    return null;
   }
 
   // 1. Meta: 100% universal across all users worldwide
@@ -93,7 +96,7 @@ function getCanonicalCacheUrl(requestUrl) {
 
   // 3. Subtitles: Partitioned by language preference and subtitle track mode (bypass shared cache when user supplies private subtitle keys)
   if (endpoint === 'subtitles' && pathSegments.length >= 3) {
-    if (cfg.subdlApiKey) return null;
+    if (cfg.subdlApiKey || cfg.subsourceApiKey) return null;
     const type = pathSegments[1];
     const id = pathSegments.slice(2).join('/');
     const prefLang = cfg.prefLang ? String(cfg.prefLang).toLowerCase() : 'en';
