@@ -7190,13 +7190,16 @@ function isJunkOrBonusFile(s, targetTitle = '') {
   return false;
 }
 
-function isUnreleasedMovieDate(releaseDateStr, nowMs = Date.now()) {
+function isUnreleasedDate(releaseDateStr, nowMs = Date.now(), bufferHours = 48) {
   const raw = String(releaseDateStr || '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
   const releaseMs = Date.parse(`${raw}T00:00:00Z`);
   if (!Number.isFinite(releaseMs)) return false;
-  // Allow a 48-hour window before official release date for early international premieres/timezones
-  return releaseMs > (nowMs + 2 * 24 * 60 * 60 * 1000);
+  return releaseMs > (nowMs + bufferHours * 60 * 60 * 1000);
+}
+
+function isUnreleasedMovieDate(releaseDateStr, nowMs = Date.now()) {
+  return isUnreleasedDate(releaseDateStr, nowMs, 48);
 }
 
 function doesStreamMatchSeriesEpisode(s, reqSeason, reqEpisode) {
@@ -7667,6 +7670,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
         const tvData = await fetchTmdb(`/tv/${tmdbTargetId}`, { append_to_response: 'external_ids' });
         const showImdb = tvData.external_ids?.imdb_id;
         targetTitle = tvData.name || '';
+        targetReleaseDate = tvData.first_air_date || '';
         if (showImdb && season && ep) {
           imdbTarget = `${showImdb}:${season}:${ep}`;
         } else {
@@ -7683,6 +7687,8 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
         if (type === 'movie' && match.release_date) {
           targetReleaseDate = match.release_date;
           targetYear = parseInt(match.release_date.slice(0, 4), 10) || 0;
+        } else if (type === 'series' && match.first_air_date) {
+          targetReleaseDate = match.first_air_date;
         }
       }
     }
@@ -7697,11 +7703,16 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
       recordPopularItem(type === 'movie' ? 'movie' : 'series', canonId, targetTitle);
     }
 
-    // 1. Fetch BYOA Streams & Official Trailer
-    let byoaStreams = [];
-    if (tmdbTargetId) {
-      byoaStreams = await fetchByoaStreams(type, tmdbTargetId, targetTitle || 'Title', getTmdbRegion(region));
-    }
+    const epNumsMatch = (type === 'series') ? String(imdbTarget || id || '').match(/:(\d+):(\d+)$/) : null;
+    const checkSeason = epNumsMatch ? parseInt(epNumsMatch[1], 10) : 0;
+    const checkEpisode = epNumsMatch ? parseInt(epNumsMatch[2], 10) : 0;
+
+    // 1. Fetch BYOA Streams & Official Trailer (plus TMDb episode air_date check in parallel for series)
+    const shouldCheckEpAirDate = type === 'series' && tmdbTargetId && checkSeason > 0 && checkEpisode > 0 && !isUnreleasedDate(targetReleaseDate, Date.now(), 24);
+    const [byoaStreams, epData] = await Promise.all([
+      tmdbTargetId ? fetchByoaStreams(type, tmdbTargetId, targetTitle || 'Title', getTmdbRegion(region)) : Promise.resolve([]),
+      shouldCheckEpAirDate ? fetchTmdb(`/tv/${tmdbTargetId}/season/${checkSeason}/episode/${checkEpisode}`).catch(() => null) : Promise.resolve(null)
+    ]);
 
     if (!imdbTarget) return byoaStreams;
 
@@ -7715,6 +7726,30 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
         notice.externalUrl = `https://www.imdb.com/title/${imdbTarget}/`;
       }
       return [...byoaStreams, notice];
+    }
+
+    if (type === 'series') {
+      const epAirDate = epData?.air_date || '';
+      const epTitle = epData?.name || '';
+      const isEpUnreleased = epAirDate
+        ? isUnreleasedDate(epAirDate, Date.now(), 24)
+        : isUnreleasedDate(targetReleaseDate, Date.now(), 24);
+      if (isEpUnreleased) {
+        const scheduledDate = epAirDate || targetReleaseDate;
+        const epLabel = (checkSeason > 0 && checkEpisode > 0)
+          ? `S${String(checkSeason).padStart(2, '0')}E${String(checkEpisode).padStart(2, '0')}`
+          : '';
+        const imdbBase = String(imdbTarget || '').split(':')[0];
+        const notice = {
+          name: `⏳ [NOT YET AIRED]\n${epLabel ? `${epLabel} • ` : ''}Airs ${scheduledDate}`,
+          title: `${targetTitle || 'This series'}${epLabel ? ` ${epLabel}` : ''}${epTitle ? ` ("${epTitle}")` : ''} is scheduled to air on ${scheduledDate}.\nFake pre-release torrents & trailer rips are hidden automatically — real streams will appear once it airs.`,
+          behaviorHints: { notWebReady: true }
+        };
+        if (/^tt\d+$/i.test(imdbBase)) {
+          notice.externalUrl = `https://www.imdb.com/title/${imdbBase}/`;
+        }
+        return [...byoaStreams, notice];
+      }
     }
 
     let scraperBase = (userConfig.upstream || APP_CONFIG.upstreamScraper || 'https://torrentio.strem.fun').replace(/\/$/, '');
@@ -11121,6 +11156,7 @@ export {
   sortSubtitlesByPrefLang,
   extractSrtFromZipBuffer,
   isJunkOrBonusFile,
+  isUnreleasedDate,
   isUnreleasedMovieDate
 };
 export default handleRequest;

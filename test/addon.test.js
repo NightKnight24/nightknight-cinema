@@ -11,6 +11,7 @@ import {
   sortSubtitlesByPrefLang,
   extractSrtFromZipBuffer,
   isJunkOrBonusFile,
+  isUnreleasedDate,
   isUnreleasedMovieDate,
   handleFetch
 } from '../server.js';
@@ -273,6 +274,13 @@ describe('Episode & Movie Year Filters', () => {
     assert.equal(isUnreleasedMovieDate('2026-12-16', now), true);
     assert.equal(isUnreleasedMovieDate('2026-12-07', now), false);
     assert.equal(isUnreleasedMovieDate('2024-03-01', now), false);
+  });
+
+  it('detects unaired series and future episodes beyond a 24-hour window', () => {
+    const now = Date.parse('2026-12-06T12:00:00Z');
+    assert.equal(isUnreleasedDate('2026-12-08', now, 24), true);
+    assert.equal(isUnreleasedDate('2026-12-07', now, 24), false);
+    assert.equal(isUnreleasedDate('2024-05-01', now, 24), false);
   });
 });
 
