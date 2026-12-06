@@ -126,7 +126,7 @@ function getCanonicalCacheUrl(requestUrl) {
     const hideRisk = cfg.hideRisk ? '1' : '0';
     const subMode = cfg.subMode ? String(cfg.subMode).toLowerCase() : 'all';
     const upTag = cfg.upstream ? encodeURIComponent(String(cfg.upstream).slice(0, 48)) : 'def';
-    return `https://nightknight-cache.internal/v11/stream/${type}/${id}/free/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}/${upTag}`;
+    return `https://nightknight-cache.internal/v12/stream/${type}/${id}/free/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}/${upTag}`;
   }
 
   return url.toString();

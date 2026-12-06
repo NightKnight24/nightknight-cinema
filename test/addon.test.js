@@ -10,6 +10,8 @@ import {
   doesStreamMatchMovieYear,
   sortSubtitlesByPrefLang,
   extractSrtFromZipBuffer,
+  isJunkOrBonusFile,
+  isUnreleasedMovieDate,
   handleFetch
 } from '../server.js';
 import { getCanonicalCacheUrl } from '../worker.js';
@@ -249,6 +251,28 @@ describe('Episode & Movie Year Filters', () => {
     assert.equal(doesStreamMatchMovieYear({ title: 'Dune.2024.1080p.WEB-DL.mkv' }, 2024), true);
     assert.equal(doesStreamMatchMovieYear({ title: 'Dune.1998.1080p.BluRay.mkv' }, 2024), false);
     assert.equal(doesStreamMatchMovieYear({ title: 'Dune.1080p.WEB-DL.mkv' }, 2024), true);
+  });
+
+  it('filters trailer and promo rips while sparing legitimate titles containing trailer', () => {
+    assert.equal(isJunkOrBonusFile({
+      behaviorHints: { filename: 'AvengersDoomsday_TLR-5_4K-Scope_HEVC_10bit_EN-XX_TrueHD_Atmos_71_TCQ_20260914.mkv' }
+    }, 'Avengers: Doomsday'), true);
+    assert.equal(isJunkOrBonusFile({
+      behaviorHints: { filename: 'AvengersDoomsday_Trailer-5_4K_7.1-Atmos_prores.mkv' }
+    }, 'Avengers: Doomsday'), true);
+    assert.equal(isJunkOrBonusFile({
+      behaviorHints: { filename: 'Interstellar.2014.1080p.BluRay.mkv' }
+    }, 'Interstellar'), false);
+    assert.equal(isJunkOrBonusFile({
+      behaviorHints: { filename: 'Trailer.Park.Boys.2006.1080p.mkv' }
+    }, 'Trailer Park Boys'), false);
+  });
+
+  it('detects unreleased movies beyond the 48-hour premiere window', () => {
+    const now = Date.parse('2026-12-06T12:00:00Z');
+    assert.equal(isUnreleasedMovieDate('2026-12-16', now), true);
+    assert.equal(isUnreleasedMovieDate('2026-12-07', now), false);
+    assert.equal(isUnreleasedMovieDate('2024-03-01', now), false);
   });
 });
 

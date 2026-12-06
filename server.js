@@ -7170,18 +7170,33 @@ function isPlaceholderStream(s) {
   return false;
 }
 
-function isJunkOrBonusFile(s) {
+function isJunkOrBonusFile(s, targetTitle = '') {
   const fn = String(s.behaviorHints?.filename || '').trim();
+  const folder = String(s.behaviorHints?.folderName || '').trim();
   const firstLine = String(s.title || s.description || '').split(/\r?\n/)[0] || '';
-  const target = (fn || firstLine).trim();
+  const target = [fn, folder, firstLine].filter(Boolean).join(' ').trim();
   if (!target) return false;
-  if (/\.(?:txt|nfo|jpg|jpeg|png|webp|srt|ass|ssa|sub|idx|zip|rar|7z|exe|url|lnk)$/i.test(target)) {
+  if (/\.(?:txt|nfo|jpg|jpeg|png|webp|srt|ass|ssa|sub|idx|zip|rar|7z|exe|url|lnk)$/i.test(fn || firstLine)) {
     return true;
   }
   if (/(?:^|[\s._\-\[\(])(?:sample|ncop\d*|nced\d*|creditless[\s._-]*(?:op|ed)|dvd[\s._-]*menu|bluray[\s._-]*menu)(?:[\s._\-\]\).]|$)/i.test(target)) {
     return true;
   }
+  const cleanTitle = String(targetTitle || '').toLowerCase();
+  const titleHasPromoWord = /\b(?:trailer|teaser|promo|featurette|making\s+of|behind\s+the\s+scenes|sneak\s+peek)\b/i.test(cleanTitle);
+  if (!titleHasPromoWord && /(?:^|[\s._\-\[\(])(?:trailer(?:[\s._-]?\d+)?|tlr(?:[\s._-]?\d+)?|teaser(?:[\s._-]?\d+)?|tv[\s._-]*spot(?:[\s._-]?\d+)?|featurette|behind[\s._-]*the[\s._-]*scenes|making[\s._-]*of|sneak[\s._-]*peek)(?:[\s._\-\]\).]|$)/i.test(target)) {
+    return true;
+  }
   return false;
+}
+
+function isUnreleasedMovieDate(releaseDateStr, nowMs = Date.now()) {
+  const raw = String(releaseDateStr || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
+  const releaseMs = Date.parse(`${raw}T00:00:00Z`);
+  if (!Number.isFinite(releaseMs)) return false;
+  // Allow a 48-hour window before official release date for early international premieres/timezones
+  return releaseMs > (nowMs + 2 * 24 * 60 * 60 * 1000);
 }
 
 function doesStreamMatchSeriesEpisode(s, reqSeason, reqEpisode) {
@@ -7634,6 +7649,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
     let tmdbTargetId = null;
     let targetTitle = '';
     let targetYear = 0;
+    let targetReleaseDate = '';
 
     if (id.startsWith('tmdb:')) {
       if (type === 'movie') {
@@ -7641,7 +7657,8 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
         const movieData = await fetchTmdb(`/movie/${tmdbTargetId}`, { append_to_response: 'external_ids' });
         imdbTarget = movieData.external_ids?.imdb_id || movieData.imdb_id;
         targetTitle = movieData.title || '';
-        targetYear = movieData.release_date ? parseInt(movieData.release_date.slice(0, 4), 10) : 0;
+        targetReleaseDate = movieData.release_date || '';
+        targetYear = targetReleaseDate ? parseInt(targetReleaseDate.slice(0, 4), 10) : 0;
       } else {
         const parts = id.replace('tmdb:', '').split(':');
         tmdbTargetId = parts[0];
@@ -7664,6 +7681,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
         tmdbTargetId = String(match.id);
         targetTitle = match.title || match.name || '';
         if (type === 'movie' && match.release_date) {
+          targetReleaseDate = match.release_date;
           targetYear = parseInt(match.release_date.slice(0, 4), 10) || 0;
         }
       }
@@ -7686,6 +7704,18 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
     }
 
     if (!imdbTarget) return byoaStreams;
+
+    if (type === 'movie' && isUnreleasedMovieDate(targetReleaseDate)) {
+      const notice = {
+        name: `⏳ [NOT YET RELEASED]\nComing ${targetReleaseDate}`,
+        title: `${targetTitle || 'This movie'} releases on ${targetReleaseDate}.\nFake pre-release torrents & trailer rips are hidden automatically — real streams will appear once verified releases drop.`,
+        behaviorHints: { notWebReady: true }
+      };
+      if (/^tt\d+$/i.test(String(imdbTarget || ''))) {
+        notice.externalUrl = `https://www.imdb.com/title/${imdbTarget}/`;
+      }
+      return [...byoaStreams, notice];
+    }
 
     let scraperBase = (userConfig.upstream || APP_CONFIG.upstreamScraper || 'https://torrentio.strem.fun').replace(/\/$/, '');
     const activeRdToken = (userConfig.realDebrid || '').trim();
@@ -7876,7 +7906,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
       }
     }
 
-    let rawStreams = Array.from(dedupedMap.values()).filter(st => !isJunkOrBonusFile(st));
+    let rawStreams = Array.from(dedupedMap.values()).filter(st => !isJunkOrBonusFile(st, targetTitle));
 
     // When cached RD+ instant streams are available, drop uncached RD cloud-download torrents
     // (uncached links almost always resolve to downloading.mp4, rate_limited.mp4, or dead slates).
@@ -11089,6 +11119,8 @@ export {
   doesStreamMatchSeriesEpisode,
   doesStreamMatchMovieYear,
   sortSubtitlesByPrefLang,
-  extractSrtFromZipBuffer
+  extractSrtFromZipBuffer,
+  isJunkOrBonusFile,
+  isUnreleasedMovieDate
 };
 export default handleRequest;
