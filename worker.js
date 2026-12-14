@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import { handleFetch, exportStatsSnapshot, importStatsSnapshot } from './server.js';
 
 const STATE_CACHE_URL = 'https://nightknight-state.internal/stats-v2.json';
+const EDGE_STATE_PERSIST_MS = 60000;
 let edgeCacheHits = 0;
 let edgeCacheMisses = 0;
 let stateHydrated = false;
@@ -112,10 +114,12 @@ function getCanonicalCacheUrl(requestUrl) {
     return `https://nightknight-cache.internal/manifest/${safeHost}/${hasRd}/${region}.json`;
   }
 
-  // 5. Streams: Free P2P streams shared by preference profile; Real-Debrid streams bypass shared edge cache completely
+  // 5. Streams: Cached in Cloudflare Edge under shared free profile or isolated per-user sha256 RD token hash
   if (endpoint === 'stream' && pathSegments.length >= 3) {
     const rawTok = String(cfg.realDebrid || cfg.rdToken || cfg.debridToken || '').trim();
-    if (rawTok) return null;
+    const rdBucket = rawTok
+      ? `rd-${crypto.createHash('sha256').update(rawTok).digest('hex').slice(0, 16)}`
+      : 'free';
 
     const type = pathSegments[1];
     const id = pathSegments.slice(2).join('/');
@@ -126,7 +130,7 @@ function getCanonicalCacheUrl(requestUrl) {
     const hideRisk = cfg.hideRisk ? '1' : '0';
     const subMode = cfg.subMode ? String(cfg.subMode).toLowerCase() : 'all';
     const upTag = cfg.upstream ? encodeURIComponent(String(cfg.upstream).slice(0, 48)) : 'def';
-    return `https://nightknight-cache.internal/v12/stream/${type}/${id}/free/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}/${upTag}`;
+    return `https://nightknight-cache.internal/v13/stream/${type}/${id}/${rdBucket}/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}/${upTag}`;
   }
 
   return url.toString();
@@ -149,25 +153,31 @@ function withEdgeHeaders(request, colo, cfCountry) {
 
 function persistStateToEdge(edgeCache, ctx) {
   if (!edgeCache) return;
-  try {
-    lastStatePersistAt = Date.now();
-    const snap = {
-      ...exportStatsSnapshot(),
-      edgeCacheHits,
-      edgeCacheMisses
-    };
-    const stateRes = new Response(JSON.stringify(snap), {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'public, max-age=2592000'
-      }
-    });
-    const putPromise = edgeCache.put(STATE_CACHE_URL, stateRes);
-    if (ctx && typeof ctx.waitUntil === 'function') {
-      ctx.waitUntil(putPromise);
+  lastStatePersistAt = Date.now();
+  const writeTask = () => {
+    try {
+      const snap = {
+        ...exportStatsSnapshot(),
+        edgeCacheHits,
+        edgeCacheMisses
+      };
+      const stateRes = new Response(JSON.stringify(snap), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'public, max-age=2592000'
+        }
+      });
+      return edgeCache.put(STATE_CACHE_URL, stateRes);
+    } catch (_) {
+      return undefined;
     }
-  } catch (_) {}
+  };
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(Promise.resolve().then(writeTask).catch(() => {}));
+  } else {
+    Promise.resolve().then(writeTask).catch(() => {});
+  }
 }
 
 export default {
@@ -206,9 +216,10 @@ export default {
       } catch (_) {}
     }
 
-    // 3. Check Cloudflare Edge Cache (caches.default) using canonicalized multi-user cache keys
+    // 3. Check Cloudflare Edge Cache (caches.default) using canonicalized multi-user (or per-RD-hash) cache keys
     const isCacheableGet = request.method === 'GET' && /\/(manifest\.json|catalog\/|meta\/|subtitles\/|stream\/|api\/sub-signs\/)/.test(url.pathname);
     const canonicalCacheUrl = isCacheableGet ? getCanonicalCacheUrl(request.url) : null;
+    const isPrivateRdStream = Boolean(canonicalCacheUrl && canonicalCacheUrl.includes('/rd-'));
     const cacheKey = canonicalCacheUrl && edgeCache ? new Request(canonicalCacheUrl, { method: 'GET' }) : null;
 
     if (cacheKey) {
@@ -216,12 +227,16 @@ export default {
         const cached = await edgeCache.match(cacheKey);
         if (cached) {
           edgeCacheHits++;
-          if (Date.now() - lastStatePersistAt > 15000) {
+          if (Date.now() - lastStatePersistAt > EDGE_STATE_PERSIST_MS) {
             persistStateToEdge(edgeCache, ctx);
           }
           const hitRes = new Response(cached.body, cached);
+          hitRes.headers.delete('x-nightknight-rd-cacheable');
           hitRes.headers.set('X-NightKnight-Cache', 'HIT');
           hitRes.headers.set('Access-Control-Allow-Origin', '*');
+          if (isPrivateRdStream) {
+            hitRes.headers.set('Cache-Control', 'private, no-store, max-age=0');
+          }
           return hitRes;
         }
       } catch (_) {}
@@ -231,7 +246,8 @@ export default {
     // 4. Dispatch to universal NightKnight Cinema handler with edge metadata headers
     const response = await handleFetch(withEdgeHeaders(request, colo, cfCountry));
 
-    // 5. Populate Cloudflare Edge Cache on 200 public JSON responses & persist stats snapshot
+    // 5. Populate Cloudflare Edge Cache on 200 public JSON responses (or per-user hashed RD streams) & throttle stats persistence
+    const isRdCacheable = isPrivateRdStream && response && response.status === 200 && response.headers.get('x-nightknight-rd-cacheable') === '1';
     if (cacheKey && response && response.status === 200) {
       const cc = response.headers.get('cache-control') || '';
       if (cc.includes('public')) {
@@ -243,11 +259,30 @@ export default {
             await putPromise;
           }
         } catch (_) {}
+      } else if (isRdCacheable) {
+        try {
+          const rdCacheHeaders = new Headers(response.headers);
+          rdCacheHeaders.delete('x-nightknight-rd-cacheable');
+          rdCacheHeaders.set('Cache-Control', 'public, max-age=300');
+          const rdCacheCopy = new Response(response.clone().body, { status: 200, headers: rdCacheHeaders });
+          const putPromise = edgeCache.put(cacheKey, rdCacheCopy);
+          if (ctx && typeof ctx.waitUntil === 'function') {
+            ctx.waitUntil(putPromise);
+          } else {
+            await putPromise;
+          }
+        } catch (_) {}
       }
     }
 
-    if (edgeCache && url.pathname !== '/api/stats' && (Date.now() - lastStatePersistAt > 8000 || url.pathname.includes('/stream/') || url.pathname.endsWith('/manifest.json'))) {
+    if (edgeCache && url.pathname !== '/api/stats' && (Date.now() - lastStatePersistAt > EDGE_STATE_PERSIST_MS)) {
       persistStateToEdge(edgeCache, ctx);
+    }
+
+    if (response && response.headers && response.headers.has('x-nightknight-rd-cacheable')) {
+      const cleanOut = new Response(response.body, response);
+      cleanOut.headers.delete('x-nightknight-rd-cacheable');
+      return cleanOut;
     }
 
     return response;

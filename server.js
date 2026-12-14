@@ -17,6 +17,7 @@ const CONFIG_PATH = path.join(__dirname, 'config.json');
 
 const TMDB_API_KEY = process.env.TMDB_API_KEY || '3157bd6dacbc3a653ae2e5a3b19beb20';
 const TMDB_KEY_STORE = new AsyncLocalStorage();
+const IS_CLOUDFLARE_WORKER = typeof globalThis.navigator !== 'undefined' && globalThis.navigator.userAgent === 'Cloudflare-Workers';
 const PORT = process.env.PORT || 7000;
 const HOST = process.env.HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
 
@@ -2334,7 +2335,7 @@ function getServerBootTime() {
 
 let saveStatsTimer = null;
 function persistStats() {
-  if (saveStatsTimer) return;
+  if (IS_CLOUDFLARE_WORKER || saveStatsTimer) return;
   saveStatsTimer = setTimeout(() => {
     saveStatsTimer = null;
     try {
@@ -2372,6 +2373,14 @@ function recordPopularItem(category, id, title, extraMeta = {}) {
 
 const RECENT_ACTIVITY = [];
 
+function topBucketEntries(bucket, maxEntries = 50) {
+  if (!bucket || typeof bucket !== 'object') return {};
+  const entries = Object.entries(bucket);
+  if (entries.length <= maxEntries) return bucket;
+  entries.sort((a, b) => (b[1]?.count || 0) - (a[1]?.count || 0));
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
 /** Serialize live telemetry & leaderboards for file/Edge persistence. */
 function exportStatsSnapshot() {
   return {
@@ -2393,14 +2402,14 @@ function exportStatsSnapshot() {
     estimatedInstalls: Math.max(STATS.estimatedInstalls || 0, STATS.uniqueClients ? STATS.uniqueClients.size : 0),
     rdClientsCount: STATS.rdClients ? STATS.rdClients.size : 0,
     freeClientsCount: STATS.freeClients ? STATS.freeClients.size : 0,
-    uniqueClientHashes: Array.from(STATS.uniqueClients || []).slice(-5000),
-    rdClientHashes: Array.from(STATS.rdClients || []).slice(-2000),
-    freeClientHashes: Array.from(STATS.freeClients || []).slice(-5000),
+    uniqueClientHashes: Array.from(STATS.uniqueClients || []).slice(-500),
+    rdClientHashes: Array.from(STATS.rdClients || []).slice(-250),
+    freeClientHashes: Array.from(STATS.freeClients || []).slice(-500),
     countryCounts: STATS.countryCounts || {},
-    clientCountries: STATS.clientCountries || {},
-    popularMovies: STATS.popularMovies || {},
-    popularSeries: STATS.popularSeries || {},
-    popularChannels: STATS.popularChannels || {},
+    clientCountries: Object.fromEntries(Object.entries(STATS.clientCountries || {}).slice(-500)),
+    popularMovies: topBucketEntries(STATS.popularMovies, 50),
+    popularSeries: topBucketEntries(STATS.popularSeries, 50),
+    popularChannels: topBucketEntries(STATS.popularChannels, 50),
     lastRequestAt: STATS.lastRequestAt || null,
     edgeCacheHits: STATS.edgeCacheHits || 0,
     edgeCacheMisses: STATS.edgeCacheMisses || 0,
@@ -6604,7 +6613,24 @@ const LANGUAGE_PROFILES = {
   }
 };
 
+const LANGUAGE_PROFILES_ENTRIES = Object.entries(LANGUAGE_PROFILES);
 const DYNAMIC_LANG_PROFILE_CACHE = new Map();
+const DYNAMIC_SUB_RE_CACHE = new Map();
+const FLAG_PAIR_RE = /\uD83C[\uDDE6-\uDDFF]/;
+const ANY_LANG_HINT_RE = /[\u0400-\u04FF\u0600-\u06FF\u0900-\u0DFF\u4E00-\u9FFF\uAC00-\uD7AF]|\uD83C[\uDDE6-\uDDFF]|💬|🔤|🎙|🌐|\b(?:eng|english|en-us|en-gb|spa|spanish|esp|castellano|latino|fre|fra|french|vff|vfq|truefrench|vostfr|ger|deu|german|deutsch|ita|italian|italiano|por|pob|portuguese|pt-br|dublado|hin|hindi|tam|tamil|tel|telugu|mal|malayalam|kan|kannada|ben|bengali|pan|punjabi|mar|marathi|guj|gujarati|jpn|japanese|jap|kor|korean|rus|russian|mvo|dvo|avo|rutracker|dut|nld|dutch|nl-sub|flemish|pol|polish|lektor|tur|turkish|ara|arabic|chi|zho|zh-cn|zh-tw|mandarin|cantonese|chinese|multi|dual|dub|dubbed|sub|subs|subbed|subtitles|esub|esubs|multisub|orig|original|raw|synchro|lostfilm|hdrezka|red head sound|jaskier|newstudio|kubik|tvshows)\b/i;
+
+function getDynamicSubRegexes(cleanPref, prefProf) {
+  let cached = DYNAMIC_SUB_RE_CACHE.get(cleanPref);
+  if (!cached) {
+    const dynEscLabel = prefProf.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cached = {
+      testRe: new RegExp(`\\b(?:${prefProf.subCodes[0]}|${cleanPref}|${dynEscLabel})[\\s._-]*subs?\\b`, 'i'),
+      stripRe: new RegExp(`\\b(?:${prefProf.subCodes[0]}|${cleanPref}|${dynEscLabel})[\\s._-]*subs?\\b`, 'gi')
+    };
+    DYNAMIC_SUB_RE_CACHE.set(cleanPref, cached);
+  }
+  return cached;
+}
 
 function getLanguageProfile(code = '') {
   const c = String(code || '').trim().toLowerCase();
@@ -6637,30 +6663,34 @@ function getLanguageProfile(code = '') {
 
 function detectLangsInText(str = '', { flagsOnly = false, targetLang = '' } = {}) {
   const found = [];
-  if (!str) return found;
+  const trimmed = String(str || '').trim();
+  if (!trimmed) return found;
+  const hasFlagEmoji = FLAG_PAIR_RE.test(trimmed);
+  if (flagsOnly && !hasFlagEmoji) return found;
+
   const hasNonHindiIndianLang = !flagsOnly && (
-    /\b(tam|tamil|tel|telugu|mal|malayalam|kan|kannada|ben|bengali|pan|punjabi|mar|marathi|guj|gujarati)\b/i.test(str) ||
-    /[\u0B80-\u0DFF\u0980-\u0AFF]/.test(str)
+    /\b(tam|tamil|tel|telugu|mal|malayalam|kan|kannada|ben|bengali|pan|punjabi|mar|marathi|guj|gujarati)\b/i.test(trimmed) ||
+    /[\u0B80-\u0DFF\u0980-\u0AFF]/.test(trimmed)
   );
-  for (const [code, prof] of Object.entries(LANGUAGE_PROFILES)) {
-    const hasFlag = prof.flags.some(f => str.includes(f)) && !(code === 'hi' && hasNonHindiIndianLang);
-    const hasToken = !flagsOnly && prof.tokenRe.test(str);
-    const hasScript = !flagsOnly && prof.scriptRe && prof.scriptRe.test(str);
+  for (const [code, prof] of LANGUAGE_PROFILES_ENTRIES) {
+    const hasFlag = hasFlagEmoji && prof.flags.some(f => trimmed.includes(f)) && !(code === 'hi' && hasNonHindiIndianLang);
+    const hasToken = !flagsOnly && prof.tokenRe.test(trimmed);
+    const hasScript = !flagsOnly && prof.scriptRe && prof.scriptRe.test(trimmed);
     if (hasFlag || hasToken || hasScript) found.push(code);
   }
-  if (!flagsOnly && /[А-Яа-яЁё]/.test(str) && !found.includes('ru')) {
+  if (!flagsOnly && /[А-Яа-яЁё]/.test(trimmed) && !found.includes('ru')) {
     found.push('ru');
   }
   if (
-    ['🇨🇳', '🇹🇼', '🇭🇰'].some(f => str.includes(f)) ||
-    (!flagsOnly && /\b(?:chi|zho|zh-cn|zh-tw|mandarin|cantonese|chinese)\b/i.test(str)) ||
-    (!flagsOnly && /[\u4E00-\u9FFF]/.test(str))
+    (hasFlagEmoji && ['🇨🇳', '🇹🇼', '🇭🇰'].some(f => trimmed.includes(f))) ||
+    (!flagsOnly && /\b(?:chi|zho|zh-cn|zh-tw|mandarin|cantonese|chinese)\b/i.test(trimmed)) ||
+    (!flagsOnly && /[\u4E00-\u9FFF]/.test(trimmed))
   ) {
     if (!found.includes('zh')) found.push('zh');
   }
   if (targetLang && targetLang !== 'any' && !LANGUAGE_PROFILES[targetLang] && !found.includes(targetLang) && !flagsOnly) {
     const dynProf = getLanguageProfile(targetLang);
-    if (dynProf && (dynProf.tokenRe.test(str) || (dynProf.scriptRe && dynProf.scriptRe.test(str)))) {
+    if (dynProf && (dynProf.tokenRe.test(trimmed) || (dynProf.scriptRe && dynProf.scriptRe.test(trimmed)))) {
       found.push(targetLang);
     }
   }
@@ -6670,6 +6700,24 @@ function detectLangsInText(str = '', { flagsOnly = false, targetLang = '' } = {}
 function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = 'dub_or_orig') {
   const cleanPref = isValidPrefLang(prefLang) ? prefLang : 'en';
   const cleanDubPref = SUPPORTED_DUB_PREFS.includes(dubPref) ? dubPref : 'dub_or_orig';
+
+  // Fast path: English/any neutral releases with zero language, flag, subtitle, or foreign markers
+  if ((cleanPref === 'en' || cleanPref === 'any') && !ANY_LANG_HINT_RE.test(fullText)) {
+    const langScoreDelta = cleanPref === 'any'
+      ? 0
+      : (cleanDubPref === 'dub_first' ? 900 : (cleanDubPref === 'sub_orig' ? 1350 : 1200));
+    return {
+      langScoreDelta,
+      langBadge: cleanPref === 'any' ? '🌐 Global Release' : '🗣️ EN / Standard',
+      langKey: cleanPref === 'any' ? 'any_std' : 'en_std',
+      hasPrefMatch: cleanPref === 'any',
+      hasPrefLang: cleanPref === 'any',
+      hasPrefSub: false,
+      isHeavyRuPack: false,
+      isNeutralUnmarked: true
+    };
+  }
+
   const prefProf = cleanPref !== 'any' ? getLanguageProfile(cleanPref) : null;
 
   const lines = String(fullText || '').split(/\r?\n/);
@@ -6696,22 +6744,23 @@ function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = '
   const otherText = otherLines.join('\n');
   const subClauses = otherText.match(/\b(?:multi[\s.-]*subs?|multiple\s+subtitles?|subtitles?|subs?)\s*(?:\([^)]*\)|[:\/-][^|\[\]\n]*)?/gi) || [];
   const inlineSubMatches = otherText.match(/\b(?:eng|en|english|spa|fre|ger|ita|por|rus|ara|tur|hin|tam|tamil|tel|telugu|mal|malayalam|ben|bengali|kan|kannada|pan|punjabi|jpn|kor)[\s._-]*subs?\b/gi) || [];
-  const combinedSubText = `${subLines.join('\n')}\n${subClauses.join(' ')}\n${inlineSubMatches.join(' ')}`;
-  const detectedSubLangs = detectLangsInText(combinedSubText, { targetLang: cleanPref });
+  const combinedSubText = (subLines.length > 0 || subClauses.length > 0 || inlineSubMatches.length > 0)
+    ? `${subLines.join('\n')}\n${subClauses.join(' ')}\n${inlineSubMatches.join(' ')}`
+    : '';
+  const detectedSubLangs = combinedSubText ? detectLangsInText(combinedSubText, { targetLang: cleanPref }) : [];
   if (/\b(eng|en|english)[\s._-]*subs?\b|\besubs?\b/i.test(fullText) && !detectedSubLangs.includes('en')) {
     detectedSubLangs.push('en');
   }
-  if (prefProf && cleanPref !== 'en') {
-    const dynEscLabel = prefProf.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const dynSubRe = new RegExp(`\\b(?:${prefProf.subCodes[0]}|${cleanPref}|${dynEscLabel})[\\s._-]*subs?\\b`, 'i');
-    if (dynSubRe.test(fullText) && !detectedSubLangs.includes(cleanPref)) {
+  const dynSubRegexes = (prefProf && cleanPref !== 'any') ? getDynamicSubRegexes(cleanPref, prefProf) : null;
+  if (dynSubRegexes && cleanPref !== 'en') {
+    if (dynSubRegexes.testRe.test(fullText) && !detectedSubLangs.includes(cleanPref)) {
       detectedSubLangs.push(cleanPref);
     }
   }
 
   // 2. Audio language detection (strictly prefer 🎙️ line when present; otherwise strip subtitle clauses)
-  const micText = micLines.join('\n');
-  let micLangs = detectLangsInText(micText, { flagsOnly: true, targetLang: cleanPref });
+  const micText = micLines.length > 0 ? micLines.join('\n') : '';
+  let micLangs = micText ? detectLangsInText(micText, { flagsOnly: true, targetLang: cleanPref }) : [];
   if (micLangs.length === 0 && micText) {
     micLangs = detectLangsInText(micText, { flagsOnly: false, targetLang: cleanPref });
   }
@@ -6722,9 +6771,8 @@ function analyzeStreamLanguageAndDub(fullText = '', prefLang = 'en', dubPref = '
     .replace(/\b(?:eng|en|english|spa|fre|ger|ita|por|rus|ara|tur|hin|tam|tamil|tel|telugu|mal|malayalam|ben|bengali|kan|kannada|pan|punjabi|jpn|kor)[\s._-]*subs?\b/gi, ' ')
     .replace(/\besubs?\b/gi, ' ');
 
-  if (prefProf && cleanPref !== 'any') {
-    const dynEscLabel = prefProf.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    sanitizedAudioText = sanitizedAudioText.replace(new RegExp(`\\b(?:${prefProf.subCodes[0]}|${cleanPref}|${dynEscLabel})[\\s._-]*subs?\\b`, 'gi'), ' ');
+  if (dynSubRegexes && cleanPref !== 'any') {
+    sanitizedAudioText = sanitizedAudioText.replace(dynSubRegexes.stripRe, ' ');
   }
 
   const detectedAudioLangs = hasAuthoritativeMic
@@ -7322,8 +7370,49 @@ async function verifyTopRdStreams(streams, maxProbe = 12) {
     }
   };
 
-  const results = await Promise.all(streams.map(probeOne));
-  return results.filter(r => r.alive).map(r => r.st);
+  const head = streams.slice(0, maxProbe);
+  const tail = streams.slice(maxProbe);
+  const results = await Promise.all(head.map(probeOne));
+  return [...results.filter(r => r.alive).map(r => r.st), ...tail];
+}
+
+function preFilterStreamsForRanking(streams, prefLang = 'en', limit = 100) {
+  if (!Array.isArray(streams) || streams.length <= limit) return streams;
+  const cleanPref = isValidPrefLang(prefLang) ? prefLang : 'en';
+  const scoreCheap = (s) => ({ s, k: (isCachedRdEntry(s) ? 1_000_000 : 0) + extractSeederCount(s) });
+
+  if (cleanPref === 'any' || cleanPref === 'en') {
+    const scored = streams.map(scoreCheap);
+    scored.sort((a, b) => b.k - a.k);
+    return scored.slice(0, limit).map(x => x.s);
+  }
+
+  const prof = getLanguageProfile(cleanPref);
+  const matchesPref = (s) => {
+    if (!prof) return false;
+    const txt = `${s.name || ''} ${s.title || ''} ${s.description || ''} ${s.behaviorHints?.filename || ''}`;
+    if (prof.tokenRe && prof.tokenRe.test(txt)) return true;
+    if (prof.scriptRe && prof.scriptRe.test(txt)) return true;
+    if (prof.flags && prof.flags.some(f => txt.includes(f))) return true;
+    return false;
+  };
+
+  const prefMatches = [];
+  const rest = [];
+  for (const s of streams) {
+    if (matchesPref(s)) prefMatches.push(s);
+    else rest.push(s);
+  }
+
+  if (prefMatches.length >= limit) {
+    const scoredPref = prefMatches.map(scoreCheap);
+    scoredPref.sort((a, b) => b.k - a.k);
+    return scoredPref.slice(0, limit).map(x => x.s);
+  }
+  const remainingSlots = limit - prefMatches.length;
+  const scoredRest = rest.map(scoreCheap);
+  scoredRest.sort((a, b) => b.k - a.k);
+  return [...prefMatches, ...scoredRest.slice(0, remainingSlots).map(x => x.s)];
 }
 
 function extractStreamDedupeKey(s) {
@@ -7404,6 +7493,7 @@ function mergeScraperResults(settledList, activeRdToken, dedupedMap) {
   return { firstErrorStatus, firstErrorMsg };
 }
 
+const MAX_SCRAPER_PAYLOAD_BYTES = 2 * 1024 * 1024;
 async function fetchScraperStreams(label, url, timeoutMs = 5200) {
   try {
     const res = await safeFetchNoPrivateRedirects(url, {
@@ -7413,7 +7503,16 @@ async function fetchScraperStreams(label, url, timeoutMs = 5200) {
     if (!res.ok) {
       return { label, status: res.status, ok: false, streams: [], error: `HTTP ${res.status}` };
     }
-    const data = await res.json();
+    const cl = Number(res.headers.get('content-length') || 0);
+    if (cl > MAX_SCRAPER_PAYLOAD_BYTES) {
+      try { await res.body?.cancel(); } catch (_) {}
+      return { label, status: 413, ok: false, streams: [], error: 'Payload too large' };
+    }
+    const rawText = await res.text();
+    if (rawText.length > MAX_SCRAPER_PAYLOAD_BYTES) {
+      return { label, status: 413, ok: false, streams: [], error: 'Payload too large' };
+    }
+    const data = JSON.parse(rawText);
     const list = Array.isArray(data?.streams) ? data.streams : [];
     const tagged = list.map(st => ({ ...st, _sourceScraper: label }));
     return { label, status: res.status, ok: true, streams: tagged, error: null };
@@ -7636,7 +7735,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
   const maxQuality = userConfig.maxQuality || 'any';
   const subMode = userConfig.subMode || 'all';
   const rdKey = userConfig.realDebrid ? crypto.createHash('sha256').update(userConfig.realDebrid).digest('hex').slice(0, 12) : 'none';
-  const cacheKey = `stream:v10:${type}:${id}:${region}:${userConfig.upstream}:${userConfig.hideRisk}:${rdKey}:${prefLang}:${dubPref}:${maxQuality}:${subMode}`;
+  const cacheKey = `stream:v13:${type}:${id}:${region}:${userConfig.upstream}:${userConfig.hideRisk}:${rdKey}:${prefLang}:${dubPref}:${maxQuality}:${subMode}`;
   const baseLookupId = id.startsWith('tt') ? id.split(':')[0] : (id.startsWith('tmdb:') ? `tmdb:${id.replace('tmdb:', '').split(':')[0]}` : id);
   const cachedTitleInfo = ID_TITLE_CACHE.get(baseLookupId);
   const cached = getCache(cacheKey);
@@ -7765,10 +7864,12 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
       }
     }
 
-    const inlineSubPromise = Promise.race([
-      handleSubtitles(type, imdbTarget, '', userConfig, rootUrl, baseUrl).catch(() => []),
-      new Promise(resolve => setTimeout(() => resolve([]), 2800))
-    ]);
+    const inlineSubPromise = (subMode === 'signs_only')
+      ? Promise.race([
+          handleSubtitles(type, imdbTarget, '', userConfig, rootUrl, baseUrl).catch(() => []),
+          new Promise(resolve => setTimeout(() => resolve([]), 2800))
+        ])
+      : Promise.resolve([]);
 
     const dedupedMap = new Map();
     const wave1Targets = [];
@@ -7981,6 +8082,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
       UPSTREAM_HEALTH.lastError = firstErrorMsg;
     }
 
+    rawStreams = preFilterStreamsForRanking(rawStreams, prefLang, 100);
     let rankedStreams = optimizeAndRankStreams(rawStreams, userConfig, type, id);
     if (activeRdToken && rankedStreams.length > 0) {
       // Live-probe top 12 RD links to strip dead/copyright-removed slate.elfhosted.com & downloading.mp4 videos
@@ -9365,6 +9467,7 @@ export async function handleRequest(req, res) {
       const hasPlayable = Array.isArray(streams) && streams.some(st => st && (st.url || st.infoHash || (!isMovieOrSeriesStream && st.ytId)));
       if (userConfig && userConfig.realDebrid) {
         res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+        if (hasPlayable) res.setHeader('X-NightKnight-Rd-Cacheable', '1');
       } else if (hasPlayable) {
         res.setHeader('Cache-Control', 'public, max-age=600, s-maxage=1200, stale-while-revalidate=3600');
       } else {
@@ -11157,6 +11260,7 @@ export {
   extractSrtFromZipBuffer,
   isJunkOrBonusFile,
   isUnreleasedDate,
-  isUnreleasedMovieDate
+  isUnreleasedMovieDate,
+  preFilterStreamsForRanking
 };
 export default handleRequest;

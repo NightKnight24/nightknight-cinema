@@ -13,6 +13,9 @@ import {
   isJunkOrBonusFile,
   isUnreleasedDate,
   isUnreleasedMovieDate,
+  preFilterStreamsForRanking,
+  exportStatsSnapshot,
+  importStatsSnapshot,
   handleFetch
 } from '../server.js';
 import { getCanonicalCacheUrl } from '../worker.js';
@@ -313,15 +316,73 @@ describe('Subtitle Sorting (sortSubtitlesByPrefLang)', () => {
 });
 
 describe('Cloudflare Worker Edge Cache Privacy & Partitioning', () => {
-  it('bypasses edge cache for any RD stream request and partitions free streams by prefLang', () => {
-    const rdB64 = encodeCfg({ realDebrid: 'FAKE_RD_TOKEN_123456', prefLang: 'ta' });
-    assert.equal(getCanonicalCacheUrl(`https://nk.example.com/${rdB64}/stream/movie/tt0816692.json`), null);
-    assert.equal(getCanonicalCacheUrl('https://nk.example.com/realdebrid=FAKE_RD_TOKEN_123456/stream/movie/tt0816692.json'), null);
+  it('isolates RD stream cache keys per hashed token and partitions free streams by prefLang', () => {
+    const rdB64A = encodeCfg({ realDebrid: 'FAKE_RD_TOKEN_ALPHA_123', prefLang: 'ta' });
+    const rdB64B = encodeCfg({ realDebrid: 'FAKE_RD_TOKEN_BETA_456', prefLang: 'ta' });
+    const rdUrlA = getCanonicalCacheUrl(`https://nk.example.com/${rdB64A}/stream/movie/tt0816692.json`);
+    const rdUrlB = getCanonicalCacheUrl(`https://nk.example.com/${rdB64B}/stream/movie/tt0816692.json`);
+    const rdLegacyA = getCanonicalCacheUrl('https://nk.example.com/realdebrid=FAKE_RD_TOKEN_ALPHA_123/stream/movie/tt0816692.json');
+
+    assert.match(rdUrlA, /^https:\/\/nightknight-cache\.internal\/v13\/stream\/movie\/tt0816692\.json\/rd-[a-f0-9]{16}\//);
+    assert.equal(rdUrlA.includes('FAKE_RD_TOKEN'), false);
+    assert.notEqual(rdUrlA, rdUrlB);
+    assert.match(rdLegacyA, /\/rd-[a-f0-9]{16}\//);
 
     const taFree = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'ta' })}/stream/movie/tt0816692.json`);
     const enFree = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'en' })}/stream/movie/tt0816692.json`);
-    assert.ok(taFree && enFree);
+    assert.match(taFree, /\/v13\/stream\/movie\/tt0816692\.json\/free\/GB\/ta\//);
     assert.notEqual(taFree, enFree);
+    assert.notEqual(taFree, rdUrlA);
+  });
+
+  it('pre-filters oversized stream pools while preserving non-English language matches', () => {
+    const streams = [];
+    for (let i = 0; i < 290; i++) {
+      streams.push({
+        name: 'Torrentio P2P\n1080p',
+        title: `Blockbuster.2024.1080p.WEB-DL.x264-${i}\n👤 ${500 - i} 💾 2.0 GB`,
+        infoHash: String(i).padStart(40, 'a'),
+        fileIdx: 0
+      });
+    }
+    streams.push({
+      name: 'Torrentio P2P\n1080p',
+      title: 'Blockbuster.2024.1080p.Tamil.தமிழ்.WEB-DL\n👤 2 💾 1.8 GB',
+      infoHash: '9'.repeat(40),
+      fileIdx: 0
+    });
+
+    const slicedTa = preFilterStreamsForRanking(streams, 'ta', 150);
+    assert.equal(slicedTa.length, 150);
+    assert.ok(slicedTa.some(s => s.infoHash === '9'.repeat(40)), 'Must preserve low-seeder Tamil stream inside 150-stream cap');
+
+    const slicedEn = preFilterStreamsForRanking(streams, 'en', 150);
+    assert.equal(slicedEn.length, 150);
+    assert.equal(slicedEn[0].infoHash, '0'.padStart(40, 'a'), 'Must keep highest-seeder English stream first');
+  });
+
+  it('caps serialized hash arrays and leaderboards in exportStatsSnapshot while keeping totals', () => {
+    const hashes = Array.from({ length: 1200 }, (_, i) => `h_${i}`);
+    const rdHashes = Array.from({ length: 400 }, (_, i) => `rd_${i}`);
+    const cc = Object.fromEntries(hashes.map(h => [h, 'GB']));
+    const popMovies = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`tt${i}`, { id: `tt${i}`, title: `Movie ${i}`, count: i + 1 }]));
+
+    importStatsSnapshot({
+      estimatedInstalls: 1200,
+      uniqueClientHashes: hashes,
+      rdClientHashes: rdHashes,
+      freeClientHashes: hashes,
+      clientCountries: cc,
+      popularMovies: popMovies
+    });
+
+    const snap = exportStatsSnapshot();
+    assert.ok(snap.uniqueClientHashes.length <= 500);
+    assert.ok(snap.rdClientHashes.length <= 250);
+    assert.ok(snap.freeClientHashes.length <= 500);
+    assert.ok(Object.keys(snap.clientCountries).length <= 500);
+    assert.ok(Object.keys(snap.popularMovies).length <= 50);
+    assert.ok(snap.estimatedInstalls >= 1200);
   });
 
   it('bypasses edge cache for subtitles when subdlApiKey or subsourceApiKey is present and for /api/subsource-srt/', () => {
