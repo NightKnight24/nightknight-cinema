@@ -129,8 +129,11 @@ function getCanonicalCacheUrl(requestUrl) {
     const maxQuality = cfg.maxQuality ? String(cfg.maxQuality).toLowerCase() : 'any';
     const hideRisk = cfg.hideRisk ? '1' : '0';
     const subMode = cfg.subMode ? String(cfg.subMode).toLowerCase() : 'all';
+    const subKeyTag = (subMode === 'signs_only' && (cfg.subdlApiKey || cfg.subsourceApiKey))
+      ? `-${crypto.createHash('sha256').update(`${cfg.subdlApiKey || ''}|${cfg.subsourceApiKey || ''}`).digest('hex').slice(0, 8)}`
+      : '';
     const upTag = cfg.upstream ? encodeURIComponent(String(cfg.upstream).slice(0, 48)) : 'def';
-    return `https://nightknight-cache.internal/v13/stream/${type}/${id}/${rdBucket}/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}/${upTag}`;
+    return `https://nightknight-cache.internal/v13/stream/${type}/${id}/${rdBucket}/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}${subKeyTag}/${upTag}`;
   }
 
   return url.toString();

@@ -14,6 +14,11 @@ import {
   isUnreleasedDate,
   isUnreleasedMovieDate,
   preFilterStreamsForRanking,
+  analyzeStreamLanguageAndDub,
+  verifyTopRdStreams,
+  readResponseTextWithByteLimit,
+  fetchScraperStreams,
+  shouldFetchInlineSubtitles,
   exportStatsSnapshot,
   importStatsSnapshot,
   handleFetch
@@ -406,6 +411,127 @@ describe('Cloudflare Worker Edge Cache Privacy & Partitioning', () => {
 
     assert.equal(getCanonicalCacheUrl('https://nk.example.com/catalog/movie/calendar-videos.json'), null);
     assert.equal(getCanonicalCacheUrl('https://nk.example.com/catalog/yt/yt_hub/genre=My%20Subscriptions%20(BYOA).json'), null);
+  });
+
+  it('separates signs_only RD stream cache keys by subtitle API keys while keeping subMode=all shared for same token', () => {
+    const rdSignsKey1 = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({
+      realDebrid: 'FAKE_RD_TOKEN_ALPHA_123',
+      subMode: 'signs_only',
+      subdlApiKey: 'SUBDL_KEY_ONE_123'
+    })}/stream/movie/tt0816692.json`);
+    const rdSignsKey2 = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({
+      realDebrid: 'FAKE_RD_TOKEN_ALPHA_123',
+      subMode: 'signs_only',
+      subdlApiKey: 'SUBDL_KEY_TWO_456'
+    })}/stream/movie/tt0816692.json`);
+    assert.notEqual(rdSignsKey1, rdSignsKey2);
+
+    const rdAllKey1 = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({
+      realDebrid: 'FAKE_RD_TOKEN_ALPHA_123',
+      subMode: 'all',
+      subdlApiKey: 'SUBDL_KEY_ONE_123'
+    })}/stream/movie/tt0816692.json`);
+    const rdAllKey2 = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({
+      realDebrid: 'FAKE_RD_TOKEN_ALPHA_123',
+      subMode: 'all',
+      subdlApiKey: 'SUBDL_KEY_TWO_456'
+    })}/stream/movie/tt0816692.json`);
+    assert.equal(rdAllKey1, rdAllKey2);
+  });
+});
+
+describe('CPU Follow-up Guards & Fast Paths', () => {
+  it('filters unsafe URLs in the unprobed tail beyond maxProbe (12) in verifyTopRdStreams', async () => {
+    const input = [];
+    for (let i = 0; i < 12; i++) {
+      input.push({ name: `RD Proxy ${i}`, url: `https://meteorfortheweebs.midnightignite.me/playback/${i}` });
+    }
+    const safeTail = { name: 'Safe Tail', url: 'https://cdn.example.com/movie.mkv' };
+    const unsafeMeta = { name: 'Unsafe Tail Metadata', url: 'https://169.254.169.254/latest/meta-data/' };
+    const unsafeHttp = { name: 'Unsafe Tail Loopback', url: 'http://127.0.0.1/bad.mkv' };
+    input.push(safeTail, unsafeMeta, unsafeHttp);
+
+    const out = await verifyTopRdStreams(input, 12);
+    assert.equal(out.length, 13);
+    assert.ok(out.some(s => s.url === safeTail.url));
+    assert.equal(out.some(s => s.url === unsafeMeta.url || s.url === unsafeHttp.url), false);
+  });
+
+  it('aborts chunked >2MB bodies without content-length before reading all chunks and skips JSON.parse', async () => {
+    let chunksPulled = 0;
+    const oneMiB = new Uint8Array(1024 * 1024).fill(97);
+    const makeOversizedResponse = () => new Response(new ReadableStream({
+      pull(controller) {
+        chunksPulled++;
+        if (chunksPulled <= 4) {
+          controller.enqueue(oneMiB);
+        } else {
+          controller.close();
+        }
+      }
+    }));
+
+    const textOut = await readResponseTextWithByteLimit(makeOversizedResponse(), 2 * 1024 * 1024);
+    assert.equal(textOut, null);
+    assert.ok(chunksPulled <= 3, `Expected reader to cancel by 3rd chunk, got ${chunksPulled}`);
+
+    // Verify fetchScraperStreams rejects >2MB chunked stream without calling JSON.parse
+    chunksPulled = 0;
+    const origFetch = globalThis.fetch;
+    const origParse = JSON.parse;
+    let parseCalls = 0;
+    try {
+      globalThis.fetch = async () => makeOversizedResponse();
+      JSON.parse = (...args) => {
+        parseCalls++;
+        return origParse(...args);
+      };
+      const res = await fetchScraperStreams('TestOversized', 'https://example.com/stream/movie/tt0816692.json', 2000);
+      assert.equal(res.status, 413);
+      assert.equal(res.ok, false);
+      assert.equal(res.error, 'Payload too large');
+      assert.equal(parseCalls, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+      JSON.parse = origParse;
+    }
+
+    // Small valid chunked body still passes through
+    const smallRes = new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"streams":[]}'));
+        controller.close();
+      }
+    }));
+    assert.equal(await readResponseTextWithByteLimit(smallRes, 2 * 1024 * 1024), '{"streams":[]}');
+  });
+
+  it('uses fast path in analyzeStreamLanguageAndDub for neutral unmarked streams across all dub modes', () => {
+    const plainTitle = 'Inception.2010.1080p.BluRay.x264-GROUP\n💾 2.4 GB';
+    const dDefault = analyzeStreamLanguageAndDub(plainTitle, 'en', 'dub_or_orig');
+    assert.equal(dDefault.langScoreDelta, 1200);
+    assert.equal(dDefault.langKey, 'en_std');
+    assert.equal(dDefault.langBadge, '🗣️ EN / Standard');
+    assert.equal(dDefault.isNeutralUnmarked, true);
+
+    const dDubFirst = analyzeStreamLanguageAndDub(plainTitle, 'en', 'dub_first');
+    assert.equal(dDubFirst.langScoreDelta, 900);
+
+    const dSubOrig = analyzeStreamLanguageAndDub(plainTitle, 'en', 'sub_orig');
+    assert.equal(dSubOrig.langScoreDelta, 1350);
+
+    const dAny = analyzeStreamLanguageAndDub(plainTitle, 'any', 'dub_or_orig');
+    assert.equal(dAny.langScoreDelta, 0);
+    assert.equal(dAny.langKey, 'any_std');
+    assert.equal(dAny.langBadge, '🌐 Global Release');
+    assert.equal(dAny.isNeutralUnmarked, true);
+  });
+
+  it('gates inline subtitle fetch strictly to subMode === signs_only', () => {
+    assert.equal(shouldFetchInlineSubtitles('signs_only'), true);
+    assert.equal(shouldFetchInlineSubtitles('all'), false);
+    assert.equal(shouldFetchInlineSubtitles(''), false);
+    assert.equal(shouldFetchInlineSubtitles(undefined), false);
   });
 });
 

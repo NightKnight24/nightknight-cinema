@@ -7370,12 +7370,17 @@ async function verifyTopRdStreams(streams, maxProbe = 12) {
     }
   };
 
-  const head = streams.slice(0, maxProbe);
-  const tail = streams.slice(maxProbe);
+  const safeStreams = streams.filter(st => {
+    if (!st || !st.url || !/^https?:\/\//i.test(st.url)) return true;
+    return isSafeUpstream(st.url);
+  });
+  const head = safeStreams.slice(0, maxProbe);
+  const tail = safeStreams.slice(maxProbe);
   const results = await Promise.all(head.map(probeOne));
   return [...results.filter(r => r.alive).map(r => r.st), ...tail];
 }
 
+// Intentional cap of 100 streams (Stremio receives top 35; keeps ranking <5 ms on Workers' 10 ms CPU cap while preserving all non-English language matches first).
 function preFilterStreamsForRanking(streams, prefLang = 'en', limit = 100) {
   if (!Array.isArray(streams) || streams.length <= limit) return streams;
   const cleanPref = isValidPrefLang(prefLang) ? prefLang : 'en';
@@ -7494,6 +7499,39 @@ function mergeScraperResults(settledList, activeRdToken, dedupedMap) {
 }
 
 const MAX_SCRAPER_PAYLOAD_BYTES = 2 * 1024 * 1024;
+async function readResponseTextWithByteLimit(res, maxBytes = MAX_SCRAPER_PAYLOAD_BYTES) {
+  const cl = Number(res.headers?.get?.('content-length') || 0);
+  if (cl > maxBytes) {
+    try { await res.body?.cancel(); } catch (_) {}
+    return null;
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const parts = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunkLen = value ? value.byteLength : 0;
+      totalBytes += chunkLen;
+      if (totalBytes > maxBytes) {
+        try { await reader.cancel(); } catch (_) {}
+        return null;
+      }
+      if (chunkLen > 0) {
+        parts.push(decoder.decode(value, { stream: true }));
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) parts.push(tail);
+    return parts.join('');
+  }
+  const txt = await res.text();
+  if (Buffer.byteLength(txt, 'utf8') > maxBytes) return null;
+  return txt;
+}
+
 async function fetchScraperStreams(label, url, timeoutMs = 5200) {
   try {
     const res = await safeFetchNoPrivateRedirects(url, {
@@ -7503,13 +7541,8 @@ async function fetchScraperStreams(label, url, timeoutMs = 5200) {
     if (!res.ok) {
       return { label, status: res.status, ok: false, streams: [], error: `HTTP ${res.status}` };
     }
-    const cl = Number(res.headers.get('content-length') || 0);
-    if (cl > MAX_SCRAPER_PAYLOAD_BYTES) {
-      try { await res.body?.cancel(); } catch (_) {}
-      return { label, status: 413, ok: false, streams: [], error: 'Payload too large' };
-    }
-    const rawText = await res.text();
-    if (rawText.length > MAX_SCRAPER_PAYLOAD_BYTES) {
+    const rawText = await readResponseTextWithByteLimit(res, MAX_SCRAPER_PAYLOAD_BYTES);
+    if (rawText === null) {
       return { label, status: 413, ok: false, streams: [], error: 'Payload too large' };
     }
     const data = JSON.parse(rawText);
@@ -7519,6 +7552,10 @@ async function fetchScraperStreams(label, url, timeoutMs = 5200) {
   } catch (e) {
     return { label, status: 0, ok: false, streams: [], error: e.message || 'Fetch error' };
   }
+}
+
+function shouldFetchInlineSubtitles(subMode = 'all') {
+  return subMode === 'signs_only';
 }
 
 // Handle Streams Request
@@ -7864,7 +7901,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
       }
     }
 
-    const inlineSubPromise = (subMode === 'signs_only')
+    const inlineSubPromise = shouldFetchInlineSubtitles(subMode)
       ? Promise.race([
           handleSubtitles(type, imdbTarget, '', userConfig, rootUrl, baseUrl).catch(() => []),
           new Promise(resolve => setTimeout(() => resolve([]), 2800))
@@ -8082,6 +8119,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
       UPSTREAM_HEALTH.lastError = firstErrorMsg;
     }
 
+    // Intentional pre-filter cap of 100 (documented on preFilterStreamsForRanking above)
     rawStreams = preFilterStreamsForRanking(rawStreams, prefLang, 100);
     let rankedStreams = optimizeAndRankStreams(rawStreams, userConfig, type, id);
     if (activeRdToken && rankedStreams.length > 0) {
@@ -11261,6 +11299,11 @@ export {
   isJunkOrBonusFile,
   isUnreleasedDate,
   isUnreleasedMovieDate,
-  preFilterStreamsForRanking
+  preFilterStreamsForRanking,
+  analyzeStreamLanguageAndDub,
+  verifyTopRdStreams,
+  readResponseTextWithByteLimit,
+  fetchScraperStreams,
+  shouldFetchInlineSubtitles
 };
 export default handleRequest;
