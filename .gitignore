@@ -8,3 +8,4 @@ stats.json
 feedback.json
 nightknight-player/
 .stats-salt
+*.err

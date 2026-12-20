@@ -133,7 +133,7 @@ function getCanonicalCacheUrl(requestUrl) {
       ? `-${crypto.createHash('sha256').update(`${cfg.subdlApiKey || ''}|${cfg.subsourceApiKey || ''}`).digest('hex').slice(0, 8)}`
       : '';
     const upTag = cfg.upstream ? encodeURIComponent(String(cfg.upstream).slice(0, 48)) : 'def';
-    return `https://nightknight-cache.internal/v13/stream/${type}/${id}/${rdBucket}/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}${subKeyTag}/${upTag}`;
+    return `https://nightknight-cache.internal/v14/stream/${type}/${id}/${rdBucket}/${region}/${prefLang}/${dubPref}/${maxQuality}/${hideRisk}/${subMode}${subKeyTag}/${upTag}`;
   }
 
   return url.toString();

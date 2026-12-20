@@ -12,7 +12,7 @@ license: mit
 short_description: All-in-One Stremio Addon (4K/RD, 80+ Subs, 2200+ Live TV)
 ---
 
-# ⚔️ NightKnight Cinema — Stremio Addon (v2.0.0)
+# ⚔️ NightKnight Cinema — Stremio Addon (v2.1.0)
 
 > **Created by NightKnight**  
 > The ultimate all-in-one cinema & media hub (**v2.0 Major Release**): Multi-Indexer Stream Failover & Deduplication (`Torrentio` + `ThePirateBay+`), Resolution Priority Selector (`4K / 1080p / Best Available`) + Automatic CAM/TS/Screener Shield, Universal Multi-Language Subtitles Engine (inline playback, 80+ languages, anime & REST fallbacks), Priority Language & Dubbing Stream Sorter (Preferred Audio, Dubbed Priority, Subbed/Original Priority), 2,200+ Free-to-Air, FAST & International Live Radio Channels across UK, US, EU & LATAM with Multi-Server Backup Failover, Interactive Right-Panel Live EPG TV Guide (Now Airing + Up Next), Next-Gen YouTube Hub (Channel pages, video browsing, @handles BYOA subscriptions, calendar sync), Next-Gen Twitch Hub (Live 1080p60 HLS feeds, streamer search, VODs, clips), Global Country Name Telemetry & Trending Leaderboards, Torrentio Real-Debrid Integration (Zero-Buffering High-Speed Cloud Caching), Native DRM-Free Cinema, BYOA streaming hubs (Netflix, BBC iPlayer, ITVX, Channel 4, Disney+, Prime, Max), Curated Franchises in release order, Verified IMDb & TMDb Ratings, Home Theater Audio/Video tags, real-time community feedback & live telemetry.
@@ -26,11 +26,21 @@ short_description: All-in-One Stremio Addon (4K/RD, 80+ Subs, 2200+ Live TV)
 * 👑 **Support on Throne (Mystery Gifts & Community Goals)**: [https://throne.com/nightknight24](https://throne.com/nightknight24)
 * 📖 **Step-by-Step User Guide**: [Read Tutorial Below](#-complete-step-by-step-user-guide-how-to-use-everything)
 * 👨‍💻 **Developer Profile & Projects**: [https://github.com/NightKnight24](https://github.com/NightKnight24)
-* 📦 **Official Releases**: [GitHub Releases (v2.0.0)](https://github.com/NightKnight24/nightknight-cinema/releases)
+* 📦 **Official Releases**: [GitHub Releases (v2.1.0)](https://github.com/NightKnight24/nightknight-cinema/releases)
 * 🐳 **Container Packages**: [GitHub Packages (`ghcr.io`)](https://github.com/NightKnight24/nightknight-cinema/pkgs/container/nightknight-cinema)
 * 📊 **Live Anonymized Analytics & Telemetry**: [https://nightknight-cinema.nightknight24.workers.dev/api/stats](https://nightknight-cinema.nightknight24.workers.dev/api/stats)
 * 🐛 **Issue Tracker & Feature Requests**: [GitHub Issues](https://github.com/NightKnight24/nightknight-cinema/issues)
 * 💬 **Community Discussions**: [GitHub Discussions](https://github.com/NightKnight24/nightknight-cinema/discussions)
+
+---
+
+## 🆕 What’s New in v2.1.0
+
+* **🌐 Tamil & 180+ ISO 639-1 Languages**: Full preferred-language ranking, flag collision protection (`🇮🇳` Hindi vs Tamil), searchable `/configure` selector, and honest language fallback notices.
+* **💬 Multi-Source Subtitles (SubDL & SubSource)**: Optional SubDL and SubSource API v1 (with built-in ZIP-to-SRT proxy) queried in parallel alongside OpenSubtitles v3 and REST.
+* **🚀 Expanded Scraper Pools**: Up to **9 Real-Debrid** and **8 Free P2P** independent indexers with language-aware Wave 2 failover.
+* **🛡️ Unreleased, Trailer, CAM & Scam-Decoy Shield**: Blocks fake pre-release torrents on unreleased movies/unpremiered series/unaired episodes, filters trailer/promo rips & decoy video files (`readme.mkv`, `how_to_play.mp4`), and flags/demotes `HDCAMRip`/`HDTSRip`/`PreDVD` captures.
+* **⚡ Cloudflare CPU Optimization & Per-User RD Caching**: Eliminated Workers free-tier CPU-limit crashes via slimmed telemetry snapshots, regex fast-paths, streaming 2 MiB payload guards, tail SSRF validation, and isolated SHA-256 per-token Real-Debrid edge caching.
 
 ---
 

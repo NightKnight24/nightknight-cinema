@@ -21,7 +21,7 @@ const IS_CLOUDFLARE_WORKER = typeof globalThis.navigator !== 'undefined' && glob
 const PORT = process.env.PORT || 7000;
 const HOST = process.env.HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
 
-const ADDON_VERSION = '2.0.0';
+const ADDON_VERSION = '2.1.0';
 
 // Load server-wide DEFAULTS (read-only). Per-user settings live in the install URL, never on the server.
 function loadConfig() {
@@ -7032,7 +7032,7 @@ function optimizeAndRankStreams(rawStreams, userConfig = DEFAULT_USER_CONFIG, ty
 
     const isHdr = /HDR/i.test(name) || /HDR/i.test(title);
     const isDv = /\b(dolby\s*vision|dovi)\b/i.test(name + ' ' + title) || (/\bdv\b/i.test(name + ' ' + title) && !/dvd/i.test(name + ' ' + title));
-    const isCamOrScreener = /\b(cam|camrip|hdcam|hd-cam|ts|hdts|hd-ts|telesync|telecine|tc|scr|dvdscr|hdscr|screener|workprint|wp)\b/i.test(fullStreamText.replace(/_/g, ' '));
+    const isCamOrScreener = /\b(cam|camrip|cam-rip|hdcam|hd-cam|hdcamrip|hd-camrip|ts|hdts|hd-ts|hdtsrip|tsrip|telesync|telecine|tc|hdtc|predvd|pre-dvd|scr|dvdscr|dvd-scr|hdscr|screener|workprint|wp|webcam|web-cam)\b/i.test(fullStreamText.replace(/_/g, ' '));
 
     // Resolution priority score based on user preference (any vs 1080p vs 4k_only)
     let qualBonus = is4k ? 1000 : (is1080p ? 600 : (is720p ? 420 : 280));
@@ -7225,6 +7225,10 @@ function isJunkOrBonusFile(s, targetTitle = '') {
   const target = [fn, folder, firstLine].filter(Boolean).join(' ').trim();
   if (!target) return false;
   if (/\.(?:txt|nfo|jpg|jpeg|png|webp|srt|ass|ssa|sub|idx|zip|rar|7z|exe|url|lnk)$/i.test(fn || firstLine)) {
+    return true;
+  }
+  const baseName = (fn || firstLine).replace(/^📄\s*/, '').replace(/^.*[\\/]/, '').trim();
+  if (/^(?:read[\s._-]*me|how[\s._-]*to[\s._-]*(?:play|watch|open|unlock)|password|instructions?|codec(?:[\s._-]*required)?|unlock|notice|important|click[\s._-]*here|download[\s._-]*here)\.(?:mkv|mp4|avi|mov|wmv|flv|webm|m4v|ts)$/i.test(baseName)) {
     return true;
   }
   if (/(?:^|[\s._\-\[\(])(?:sample|ncop\d*|nced\d*|creditless[\s._-]*(?:op|ed)|dvd[\s._-]*menu|bluray[\s._-]*menu)(?:[\s._\-\]\).]|$)/i.test(target)) {
@@ -7772,7 +7776,7 @@ async function handleStream(type, id, userConfig = DEFAULT_USER_CONFIG, rootUrl 
   const maxQuality = userConfig.maxQuality || 'any';
   const subMode = userConfig.subMode || 'all';
   const rdKey = userConfig.realDebrid ? crypto.createHash('sha256').update(userConfig.realDebrid).digest('hex').slice(0, 12) : 'none';
-  const cacheKey = `stream:v13:${type}:${id}:${region}:${userConfig.upstream}:${userConfig.hideRisk}:${rdKey}:${prefLang}:${dubPref}:${maxQuality}:${subMode}`;
+  const cacheKey = `stream:v14:${type}:${id}:${region}:${userConfig.upstream}:${userConfig.hideRisk}:${rdKey}:${prefLang}:${dubPref}:${maxQuality}:${subMode}`;
   const baseLookupId = id.startsWith('tt') ? id.split(':')[0] : (id.startsWith('tmdb:') ? `tmdb:${id.replace('tmdb:', '').split(':')[0]}` : id);
   const cachedTitleInfo = ID_TITLE_CACHE.get(baseLookupId);
   const cached = getCache(cacheKey);

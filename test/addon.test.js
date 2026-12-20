@@ -157,6 +157,34 @@ describe('Issue #3 Stream Ranking, Language Disambiguation & HONEST Fallbacks', 
     assert.match(ranked[1].title, /HDCAM|CAMRip/i);
   });
 
+  it('flags and demotes glued HDCAMRip releases below clean WEB-DL streams', () => {
+    const rawStreams = [
+      {
+        name: 'TorrentClaw\n1080p',
+        title: '🔵 64/100 · 👤 2424\n✅ TrueSpec Verified',
+        infoHash: '4444444444444444444444444444444444444444',
+        behaviorHints: { filename: 'Avengers Doomsday (2026) 1080p HDCAMRip - x264 - 2.6GB.mkv' }
+      },
+      {
+        name: 'Torrentio\n1080p',
+        title: 'Avengers.Doomsday.2026.1080p.WEB-DL.DDP5.1.H264\n👤 80 💾 4.2 GB',
+        infoHash: '5555555555555555555555555555555555555555'
+      }
+    ];
+
+    const ranked = optimizeAndRankStreams(rawStreams, { prefLang: 'en', dubPref: 'dub_or_orig', maxQuality: 'any', hideRisk: false }, 'movie', 'tt21357150');
+    assert.equal(ranked[0].infoHash, '5555555555555555555555555555555555555555');
+    assert.equal(ranked[1].infoHash, '4444444444444444444444444444444444444444');
+    assert.match(ranked[1].name, /CAM/i);
+  });
+
+  it('filters scam decoy video files while keeping legitimate titles containing instructions', () => {
+    assert.equal(isJunkOrBonusFile({ behaviorHints: { filename: 'readme.mkv' } }, 'Avengers: Doomsday'), true);
+    assert.equal(isJunkOrBonusFile({ behaviorHints: { filename: 'How_To_Play.mp4' } }, 'Avengers: Doomsday'), true);
+    assert.equal(isJunkOrBonusFile({ behaviorHints: { filename: 'password.mkv' } }, 'Avengers: Doomsday'), true);
+    assert.equal(isJunkOrBonusFile({ behaviorHints: { filename: 'Instructions.Not.Included.2013.1080p.BluRay.mkv' } }, 'Instructions Not Included'), false);
+  });
+
   it('prevents Indian flag (🇮🇳) collision between Hindi and Tamil', () => {
     const hindiOnlyFlag = [
       {
@@ -328,14 +356,14 @@ describe('Cloudflare Worker Edge Cache Privacy & Partitioning', () => {
     const rdUrlB = getCanonicalCacheUrl(`https://nk.example.com/${rdB64B}/stream/movie/tt0816692.json`);
     const rdLegacyA = getCanonicalCacheUrl('https://nk.example.com/realdebrid=FAKE_RD_TOKEN_ALPHA_123/stream/movie/tt0816692.json');
 
-    assert.match(rdUrlA, /^https:\/\/nightknight-cache\.internal\/v13\/stream\/movie\/tt0816692\.json\/rd-[a-f0-9]{16}\//);
+    assert.match(rdUrlA, /^https:\/\/nightknight-cache\.internal\/v14\/stream\/movie\/tt0816692\.json\/rd-[a-f0-9]{16}\//);
     assert.equal(rdUrlA.includes('FAKE_RD_TOKEN'), false);
     assert.notEqual(rdUrlA, rdUrlB);
     assert.match(rdLegacyA, /\/rd-[a-f0-9]{16}\//);
 
     const taFree = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'ta' })}/stream/movie/tt0816692.json`);
     const enFree = getCanonicalCacheUrl(`https://nk.example.com/${encodeCfg({ prefLang: 'en' })}/stream/movie/tt0816692.json`);
-    assert.match(taFree, /\/v13\/stream\/movie\/tt0816692\.json\/free\/GB\/ta\//);
+    assert.match(taFree, /\/v14\/stream\/movie\/tt0816692\.json\/free\/GB\/ta\//);
     assert.notEqual(taFree, enFree);
     assert.notEqual(taFree, rdUrlA);
   });
